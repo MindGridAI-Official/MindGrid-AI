@@ -32,6 +32,10 @@ async function render(session) {
 $('loginForm').addEventListener('submit',async e=>{e.preventDefault();status('Signing in…');try {const {error}=await db.auth.signInWithPassword({email:$('email').value.trim(),password:$('password').value});$('password').value='';if(error) status(error.message);}catch(e){status(e.message);}});
 $('logout').onclick=async()=>{const {error}=await db.auth.signOut();if(error)status(error.message);};
 $('refresh').onclick=async()=>{const {data,error}=await db.auth.getSession();if(error)status(error.message);else render(data.session);};
-db.auth.onAuthStateChange((_event,session)=>{setTimeout(()=>render(session),0);});
+setInterval(() => {
+    if (!$('account').hidden && !document.hidden) {
+        $('refresh').click();
+    }
+}, 10000);db.auth.onAuthStateChange((_event,session)=>{setTimeout(()=>render(session),0);});
 })();
 </script></body></html>
