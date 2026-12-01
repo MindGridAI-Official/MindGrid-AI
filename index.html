@@ -36,6 +36,32 @@ setInterval(() => {
     if (!$('account').hidden && !document.hidden) {
         $('refresh').click();
     }
-}, 10000);db.auth.onAuthStateChange((_event,session)=>{setTimeout(()=>render(session),0);});
+}, 10000);
+ const keyButton = document.createElement('button');
+keyButton.textContent = 'Generate Worker Key';
+$('account').appendChild(keyButton);
+
+keyButton.onclick = async () => {
+    keyButton.disabled = true;
+    try {
+        const { data, error } = await db.functions.invoke(
+            'worker-create-key',
+            { body: {} }
+        );
+
+        if (error || !data?.access_key) {
+            throw new Error('Key creation failed');
+        }
+
+        window.prompt(
+            'Save your private Worker key:',
+            data.access_key
+        );
+    } catch (error) {
+        alert(error.message);
+    } finally {
+        keyButton.disabled = false;
+    }
+};db.auth.onAuthStateChange((_event,session)=>{setTimeout(()=>render(session),0);});
 })();
 </script></body></html>
