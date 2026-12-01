@@ -9,23 +9,28 @@ const db = window.supabase.createClient('https://thclptejiztffcfessuf.supabase.c
 let revision = 0;
 async function render(session) {
  const current = ++revision;
- $('stats').replaceChildren(); $('accountEmail').textContent = session?.user?.email || '';
+ if (!session) $('stats').replaceChildren(); $('accountEmail').textContent = session?.user?.email || '';
  $('loginForm').hidden = !!session; $('account').hidden = !session;
  if (!session) { status('Sign in to view your devices.'); return; }
- status('Loading statistics…');
+ if (!$('stats').children.length) status('Loading statistics…');
  try {
  const [workers, stats] = await Promise.all([
- db.from('workers').select('id,cores,ram_gb').eq('owner_id',session.user.id),
+ db.from('workers').select('id,device,status,last_seen,cores,ram_gb').eq('owner_id',session.user.id),
  db.from('worker_statistics').select('node_id,completed_jobs,total_points,avg_execution_ms')]);
  if (current !== revision) return;
  if (workers.error || stats.error) throw workers.error || stats.error;
  const map = new Map(stats.data.map(x => [x.node_id,x]));
+ const fragment = document.createDocumentFragment();
  for (const w of workers.data) {
  const r = map.get(w.id); const card = document.createElement('div'); card.className='card'; card.style.marginTop='12px';
- for (const [label,value] of [['Device',w.id],['CPU cores',w.cores ?? '—'],['RAM (GB)',w.ram_gb ?? '—'],['Verified tasks',r?.completed_jobs ?? 0],['Test points',r?.total_points ?? 0],['Average time (ms)',r?.avg_execution_ms == null ? '—' : Number(r.avg_execution_ms).toFixed(2)]]) {
+ const name = (w.device || w.id).replace(session.user.id + ':', '');
+ const online = w.status === 'online' && Number.isFinite(Date.parse(w.last_seen)) && Date.now() - Date.parse(w.last_seen) < 60000;
+ const indicator = document.createElement('p'); indicator.style.color = online ? '#4ade80' : '#f87171'; indicator.style.fontWeight = '700'; indicator.textContent = online ? '● Online' : '● Offline'; card.append(indicator);
+ for (const [label,value] of [['Device',name],['CPU cores',w.cores ?? '—'],['RAM (GB)',w.ram_gb ?? '—'],['Verified tasks',r?.completed_jobs ?? 0],['Test points',r?.total_points ?? 0],['Average time (ms)',r?.avg_execution_ms == null ? '—' : Number(r.avg_execution_ms).toFixed(2)]]) {
  const p=document.createElement('p'); p.style.overflowWrap='anywhere'; p.textContent=label+': '+value; card.append(p); }
- $('stats').append(card);
+ fragment.append(card);
  }
+ $('stats').replaceChildren(fragment);
  status(workers.data.length ? 'Statistics loaded.' : 'No devices linked to this account.');
  } catch(e) { if(current===revision) status('Unable to load statistics: '+e.message); }
 }
@@ -36,7 +41,7 @@ setInterval(() => {
     if (!$('account').hidden && !document.hidden) {
         $('refresh').click();
     }
-}, 10000);
+}, 15000);
  const keyButton = document.createElement('button');
 keyButton.textContent = 'Generate Worker Key';
 $('account').appendChild(keyButton);
