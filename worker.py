@@ -53,11 +53,21 @@ def translate(payload):
         output = translation_model.generate(**inputs, forced_bos_token_id=translation_tokenizer.get_lang_id(target), max_new_tokens=512, num_beams=2)
     return {'text':translation_tokenizer.batch_decode(output,skip_special_tokens=True)[0], 'source':source,'target':target,'model':'m2m100-418m'}
 
-def main(worker_key=None, stop_event=None, log=print):
-    log('MindGrid AI Worker V4')
-    start=time.perf_counter()
-    for _ in range(100000): hashlib.sha256(b'MindGrid AI').digest()
-    cpu_score=round(100000/(time.perf_counter()-start))
+def main(worker_key=None, stop_event=None, log=None):
+    """Run worker in desktop mode; support clean stop and event reporting."""
+    import threading
+    stop_event = stop_event or threading.Event()
+    log = log or print
+    if worker_key is None:
+        worker_key = getpass('Enter your Worker key: ').strip()
+    if not worker_key:
+        raise ValueError('Worker key is required')
+    log('MindGrid AI Worker V5')
+    start = time.perf_counter()
+    for _ in range(100000):
+        if stop_event.is_set(): return
+        hashlib.sha256(b'MindGrid AI').digest()
+    cpu_score = round(100000/max(time.perf_counter()-start, 0.001))
     gpu='Unknown'; vram_gb=0
     try:
         gpu=subprocess.check_output(['powershell','-NoProfile','-Command','(Get-CimInstance Win32_VideoController).Name'],text=True,timeout=15).strip()
@@ -65,37 +75,50 @@ def main(worker_key=None, stop_event=None, log=print):
     try:
         vram_gb=round(float(subprocess.check_output(['nvidia-smi','--query-gpu=memory.total','--format=csv,noheader,nounits'],text=True,timeout=10).strip().splitlines()[0])/1024,2)
     except Exception: pass
-    headers={'apikey':ANON_KEY,'x-worker-key':(worker_key or getpass('Enter your Worker key: ')).strip()}
+    headers={'apikey':ANON_KEY,'x-worker-key':worker_key}
+    http=requests.Session()
     def post(endpoint,data):
-        return requests.post(BASE_URL+'/'+endpoint,headers=headers,json=data,timeout=30)
-    r=post('worker-register-v2',{'device':platform.node(),'cpu':platform.processor(),'threads':os.cpu_count(),'cores':psutil.cpu_count(logical=False),'ram_gb':round(psutil.virtual_memory().total/1024**3,2),'os':platform.system(),'cpu_score':cpu_score,'gpu':gpu,'vram_gb':vram_gb})
-    r.raise_for_status(); worker_id=r.json()['worker_id']
-    log('Registration successful: '+str(worker_id))
-    while not (stop_event and stop_event.is_set()):
-        try:
-            r=post('worker-get-job-v2',{'worker_id':worker_id})
-            if r.status_code==429: time.sleep(10); continue
-            r.raise_for_status(); job=r.json().get('job')
-            if job:
-                kind=job['task_type']; p=job['payload']; start=time.perf_counter()
-                log('Job received: '+str(job['id'])+' '+str(kind))
-                if kind=='sum': result=sum(p['numbers'])
-                elif kind=='matrix_multiply': result=np.matmul(np.array(p['a']),np.array(p['b'])).tolist()
-                elif kind=='ai_sentiment': result=analyze_sentiment(p['text'])
-                elif kind=='ai_translation': result=translate(p)
-                else: raise ValueError('Unsupported task type')
-                r=post('worker-submit-result-v2',{'worker_id':worker_id,'job_id':job['id'],'result':result,'execution_time_ms':(time.perf_counter()-start)*1000})
-                r.raise_for_status(); log('Result accepted. Reward points: '+str(r.json().get('reward_points')))
-            else: log('Online. Waiting for jobs...')
-        except KeyboardInterrupt: break
-        except Exception as e: log('Worker error: '+str(e))
-        if stop_event:
+        return http.post(BASE_URL+'/'+endpoint,headers=headers,json=data,timeout=30)
+    try:
+        if stop_event.is_set(): return
+        r=post('worker-register-v2',{'device':platform.node(),'cpu':platform.processor(),
+            'threads':os.cpu_count(),'cores':psutil.cpu_count(logical=False),
+            'ram_gb':round(psutil.virtual_memory().total/1024**3,2),'os':platform.system(),
+            'cpu_score':cpu_score,'gpu':gpu,'vram_gb':vram_gb})
+        r.raise_for_status(); worker_id=r.json()['worker_id']
+        log('Registration successful: '+str(worker_id))
+        while not stop_event.is_set():
+            try:
+                r=post('worker-get-job-v2',{'worker_id':worker_id})
+                if r.status_code==429:
+                    log('Rate limited. Retrying...')
+                    stop_event.wait(10); continue
+                r.raise_for_status(); job=r.json().get('job')
+                if job:
+                    kind=job['task_type']; p=job['payload']; started=time.perf_counter()
+                    log('Job received: '+str(job['id'])+' '+str(kind))
+                    if kind=='sum': result=sum(p['numbers'])
+                    elif kind=='matrix_multiply': result=np.matmul(np.array(p['a']),np.array(p['b'])).tolist()
+                    elif kind=='ai_sentiment': result=analyze_sentiment(p['text'])
+                    elif kind=='ai_translation': result=translate(p)
+                    else: raise ValueError('Unsupported task type')
+                    # A job already claimed should be submitted even if Stop was pressed.
+                    r=post('worker-submit-result-v2',{'worker_id':worker_id,'job_id':job['id'],
+                        'result':result,'execution_time_ms':(time.perf_counter()-started)*1000})
+                    r.raise_for_status()
+                    log('Result accepted. Reward points: '+str(r.json().get('reward_points',0)))
+                else:
+                    log('Online. Waiting for jobs...')
+            except Exception as exc:
+                log('Worker error: '+str(exc))
             stop_event.wait(10)
-        else:
-            time.sleep(10)
+    finally:
+        http.close()
+        log('Worker stopped')
 
 if __name__=='__main__':
     import sys
     if '--test-translation' in sys.argv:
         print(translate({'text':'Добрый день! Как ваши дела?','source':'ru','target':'fr'}))
-    else: main()
+    else:
+        main()
