@@ -1,0 +1,13 @@
+numpy
+psutil
+requests
+onnxruntime
+tokenizers
+huggingface_hub
+torch
+transformers==4.44.2
+sentencepiece
+sacremoses
+pywebview>=5.0,<7
+keyring>=25,<27
+pyinstaller
