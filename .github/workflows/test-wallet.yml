@@ -1,0 +1,29 @@
+
+name: MindGrid Wallet Test
+
+on:
+  push:
+    paths:
+      - "mindgrid-chain/**"
+      - ".github/workflows/test-wallet.yml"
+  workflow_dispatch:
+
+jobs:
+  test-wallet:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r mindgrid-chain/requirements.txt
+
+      - name: Test wallet
+        run: python mindgrid-chain/wallet.py
+
+      - name: Test blockchain
+        run: python mindgrid-chain/chain.py
