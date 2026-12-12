@@ -297,6 +297,50 @@ class MindGridChain:
                 blocks
             )
 
+    def add_block(self, block, network_time):
+
+        with self.lock:
+
+            block = copy.deepcopy(block)
+
+            self.validate_candidate(
+                block,
+                network_time
+            )
+
+            candidate = self.chain + [block]
+
+            balances, nonces, supply = self.replay(
+                candidate
+            )
+
+            previous_state = (
+                self.chain,
+                self.balances,
+                self.nonces,
+                self.total_supply
+            )
+
+            self.chain = candidate
+            self.balances = balances
+            self.nonces = nonces
+            self.total_supply = supply
+
+            try:
+                self.save()
+
+            except Exception:
+                (
+                    self.chain,
+                    self.balances,
+                    self.nonces,
+                    self.total_supply
+                ) = previous_state
+
+                raise
+
+            return block["hash"]
+
             self.chain = blocks
             self.balances = balances
             self.nonces = nonces
