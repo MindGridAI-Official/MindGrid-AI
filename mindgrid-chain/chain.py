@@ -1,6 +1,5 @@
 
 import copy
-import hashlib
 import json
 import os
 import tempfile
@@ -15,10 +14,20 @@ from wallet import (
     verify_transaction
 )
 
+from consensus import calculate_block_hash
+from block import validate_block
+from difficulty import expected_target, INITIAL_TARGET
+from block_time import (
+    validate_block_time,
+    validate_live_block_time
+)
+from merkle import merkle_root
+from emission_schedule import block_reward
+from rewards import calculate_rewards, REWARD_TYPES
+
 
 CHAIN_FILE = Path(__file__).with_name("mindgrid-chain.json")
 ZERO_HASH = "0" * 64
-MAX_BLOCK_TRANSACTIONS = 100
 
 
 class MindGridChain:
@@ -36,30 +45,27 @@ class MindGridChain:
         else:
             self.chain = [self.genesis()]
 
-    @staticmethod
-    def calculate_hash(block):
-        payload = {
-            key: value
-            for key, value in block.items()
-            if key != "hash"
-        }
-
-        return hashlib.sha3_256(
-            canonical(payload)
-        ).hexdigest()
-
     def genesis(self):
-        block = {
+
+        header = {
             "network": NETWORK,
             "version": 1,
-            "index": 0,
+            "height": 0,
             "previous_hash": ZERO_HASH,
-            "transactions": [],
+            "timestamp": 0,
+            "producer": None,
+            "target": INITIAL_TARGET,
+            "nonce": 0,
+            "transactions_root": merkle_root([]),
             "total_supply": 0
         }
 
-        block["hash"] = self.calculate_hash(block)
-        return block
+        return {
+            "header": header,
+            "transactions": [],
+            "total_supply": 0,
+            "hash": calculate_block_hash(header)
+        }
 
     @staticmethod
     def apply_transaction(tx, balances, nonces):
@@ -82,13 +88,13 @@ class MindGridChain:
             raise ValueError("Invalid amount")
 
         if not 0 < amount <= MAX_AMOUNT:
-            raise ValueError("Amount out of range")
+            raise ValueError("Invalid amount")
 
         if type(nonce) is not int:
             raise ValueError("Invalid nonce")
 
         if nonce != nonces.get(sender, 0):
-            raise ValueError("Invalid or repeated nonce")
+            raise ValueError("Invalid transaction nonce")
 
         if balances.get(sender, 0) < amount:
             raise ValueError("Insufficient balance")
@@ -113,63 +119,35 @@ class MindGridChain:
         nonces = {}
         supply = 0
 
-        required = {
-            "network",
-            "version",
-            "index",
-            "previous_hash",
-            "transactions",
-            "total_supply",
-            "hash"
-        }
+        headers = [blocks[0]["header"]]
 
-        for index, block in enumerate(blocks):
+        for height, block in enumerate(blocks[1:], 1):
 
-            if not isinstance(block, dict):
-                raise ValueError("Invalid block")
+            target = expected_target(
+                height,
+                headers[1:]
+            )
 
-            if set(block) != required:
-                raise ValueError("Invalid block fields")
+            validate_block(
+                block,
+                headers[-1],
+                blocks[height - 1]["hash"],
+                target
+            )
 
-            if block["network"] != NETWORK:
-                raise ValueError("Wrong network")
+            header = block["header"]
 
-            if type(block["version"]) is not int:
-                raise ValueError("Invalid version")
+            validate_block_time(
+                header["timestamp"],
+                headers
+            )
 
-            if block["version"] != 1:
-                raise ValueError("Unsupported version")
-
-            if type(block["index"]) is not int:
-                raise ValueError("Invalid index")
-
-            if block["index"] != index:
-                raise ValueError("Incorrect block index")
-
-            if block["hash"] != self.calculate_hash(block):
-                raise ValueError("Block hash mismatch")
-
-            if index == 0:
-                continue
-
-            if block["previous_hash"] != blocks[index - 1]["hash"]:
-                raise ValueError("Broken blockchain")
-
-            transactions = block["transactions"]
-
-            if not isinstance(transactions, list):
-                raise ValueError("Invalid transactions")
-
-            if not 1 <= len(transactions) <= MAX_BLOCK_TRANSACTIONS:
-                raise ValueError("Invalid block size")
-
-            for tx in transactions:
+            for tx in block["transactions"]:
                 self.apply_transaction(
-                    tx, balances, nonces
+                    tx,
+                    balances,
+                    nonces
                 )
-
-            if type(block["total_supply"]) is not int:
-                raise ValueError("Invalid supply")
 
             if block["total_supply"] != supply:
                 raise ValueError("Unauthorized issuance")
@@ -180,7 +158,16 @@ class MindGridChain:
             if sum(balances.values()) != supply:
                 raise ValueError("Balance integrity failure")
 
+            headers.append(header)
+
         return balances, nonces, supply
+
+    def scheduled_reward(self, height, issued_rewards):
+
+        return calculate_rewards(
+            block_reward(height),
+            issued_rewards
+        )
 
     def validate_chain(self):
 
@@ -200,9 +187,27 @@ class MindGridChain:
                 ValueError,
                 TypeError,
                 KeyError,
-                OverflowError
+                OverflowError,
+                IndexError
             ):
                 return False
+
+    def validate_candidate(self, block, network_time):
+
+        with self.lock:
+
+            validate_live_block_time(
+                block["header"]["timestamp"],
+                network_time
+            )
+
+            candidate = (
+                self.chain + [copy.deepcopy(block)]
+            )
+
+            self.replay(candidate)
+
+            return True
 
     def get_balance(self, address):
 
@@ -219,6 +224,16 @@ class MindGridChain:
 
         with self.lock:
             return self.nonces.get(address, 0)
+
+    def get_height(self):
+
+        with self.lock:
+            return len(self.chain) - 1
+
+    def get_total_supply(self):
+
+        with self.lock:
+            return self.total_supply
 
     def save(self):
 
