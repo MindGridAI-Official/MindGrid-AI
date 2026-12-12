@@ -9,81 +9,129 @@ REWARD_CATEGORY = "mining_and_ai"
 
 REWARD_POOL = ALLOCATIONS[REWARD_CATEGORY]
 
-REWARD_TYPES = (
-    "pow",
-    "pos",
-    "ai_compute"
-)
+REWARD_LIMITS = {
+    "pow": 180_000_000 * UNIT,
+    "pos": 60_000_000 * UNIT,
+    "ai_compute": 360_000_000 * UNIT
+}
+
+REWARD_WEIGHTS = {
+    "pow": 30,
+    "pos": 10,
+    "ai_compute": 60
+}
+
+REWARD_TYPES = tuple(REWARD_LIMITS)
+
+if sum(REWARD_LIMITS.values()) != REWARD_POOL:
+    raise RuntimeError("Invalid reward allocation")
+
+if sum(REWARD_WEIGHTS.values()) != 100:
+    raise RuntimeError("Invalid reward weights")
 
 
-def calculate_rewards(
-    total_reward,
-    pow_weight,
-    pos_weight,
-    ai_weight
-):
+def validate_reward_state(issued_rewards):
+
+    if not isinstance(issued_rewards, dict):
+        raise ValueError("Invalid reward state")
+
+    if set(issued_rewards) != set(REWARD_TYPES):
+        raise ValueError("Invalid reward categories")
+
+    for category, amount in issued_rewards.items():
+
+        if type(amount) is not int:
+            raise ValueError("Invalid issued amount")
+
+        if not 0 <= amount <= REWARD_LIMITS[category]:
+            raise ValueError("Reward limit exceeded")
+
+    return True
+
+
+def calculate_rewards(total_reward, issued_rewards):
+
+    validate_reward_state(issued_rewards)
+
     if type(total_reward) is not int:
         raise ValueError("Invalid reward")
 
     if not 0 < total_reward <= REWARD_POOL:
         raise ValueError("Reward out of range")
 
-    weights = (pow_weight, pos_weight, ai_weight)
+    rewards = {}
 
-    for weight in weights:
-        if type(weight) is not int or weight < 0:
-            raise ValueError("Invalid reward weight")
+    for category in REWARD_TYPES:
 
-    total_weight = sum(weights)
+        amount = (
+            total_reward * REWARD_WEIGHTS[category] // 100
+        )
 
-    if total_weight <= 0:
-        raise ValueError("Invalid total weight")
+        remaining = (
+            REWARD_LIMITS[category]
+            - issued_rewards[category]
+        )
 
-    pow_reward = total_reward * pow_weight // total_weight
-    pos_reward = total_reward * pos_weight // total_weight
-    ai_reward = total_reward * ai_weight // total_weight
-
-    rewards = {
-        "pow": pow_reward,
-        "pos": pos_reward,
-        "ai_compute": ai_reward
-    }
+        rewards[category] = min(amount, remaining)
 
     return rewards
 
 
-def validate_rewards(rewards, issued):
+def validate_rewards(
+    rewards,
+    issued,
+    issued_rewards,
+    expected_total_reward
+):
+
+    validate_reward_state(issued_rewards)
 
     if not isinstance(rewards, dict):
         raise ValueError("Invalid rewards")
 
     if set(rewards) != set(REWARD_TYPES):
-        raise ValueError("Invalid reward types")
+        raise ValueError("Invalid reward categories")
 
-    for amount in rewards.values():
+    if sum(issued_rewards.values()) != issued[REWARD_CATEGORY]:
+        raise ValueError("Emission state mismatch")
+
+    expected = calculate_rewards(
+        expected_total_reward,
+        issued_rewards
+    )
+
+    for category, amount in rewards.items():
+
         if type(amount) is not int or amount < 0:
             raise ValueError("Invalid reward amount")
 
+        if amount != expected[category]:
+            raise ValueError("Incorrect reward")
+
+        if (
+            issued_rewards[category] + amount
+            > REWARD_LIMITS[category]
+        ):
+            raise ValueError("Reward limit exceeded")
+
     total = sum(rewards.values())
 
-    if total <= 0:
-        raise ValueError("Empty reward")
-
-    validate_issuance(
-        REWARD_CATEGORY,
-        total,
-        issued
-    )
+    if total > 0:
+        validate_issuance(
+            REWARD_CATEGORY,
+            total,
+            issued
+        )
 
     return True
 
 
-def remaining_reward_pool(issued):
+def remaining_reward_pool(issued_rewards):
 
-    if type(issued) is not int:
-        raise ValueError("Invalid emission state")
+    validate_reward_state(issued_rewards)
 
-    if not 0 <= issued <= REWARD_POOL:
-        raise ValueError("Emission limit exceeded")
-
-    return REWARD_POOL - issued
+    return {
+        category: REWARD_LIMITS[category]
+        - issued_rewards[category]
+        for category in REWARD_TYPES
+    }
