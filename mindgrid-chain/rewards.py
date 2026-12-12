@@ -6,7 +6,6 @@ from emission import (
 )
 
 REWARD_CATEGORY = "mining_and_ai"
-
 REWARD_POOL = ALLOCATIONS[REWARD_CATEGORY]
 
 REWARD_LIMITS = {
@@ -39,7 +38,6 @@ def validate_reward_state(issued_rewards):
         raise ValueError("Invalid reward categories")
 
     for category, amount in issued_rewards.items():
-
         if type(amount) is not int:
             raise ValueError("Invalid issued amount")
 
@@ -49,6 +47,23 @@ def validate_reward_state(issued_rewards):
     return True
 
 
+def cumulative_rewards(total):
+
+    if type(total) is not int:
+        raise ValueError("Invalid total")
+
+    if not 0 <= total <= REWARD_POOL:
+        raise ValueError("Invalid supply")
+
+    cycles, remainder = divmod(total, 10)
+
+    return {
+        "pow": cycles * 3 + min(remainder, 3),
+        "pos": cycles + min(max(remainder - 3, 0), 1),
+        "ai_compute": cycles * 6 + max(remainder - 4, 0)
+    }
+
+
 def calculate_rewards(total_reward, issued_rewards):
 
     validate_reward_state(issued_rewards)
@@ -56,25 +71,25 @@ def calculate_rewards(total_reward, issued_rewards):
     if type(total_reward) is not int:
         raise ValueError("Invalid reward")
 
-    if not 0 < total_reward <= REWARD_POOL:
-        raise ValueError("Reward out of range")
+    if total_reward < 0:
+        raise ValueError("Negative reward")
 
-    rewards = {}
+    previous = sum(issued_rewards.values())
+    current = previous + total_reward
 
-    for category in REWARD_TYPES:
+    if current > REWARD_POOL:
+        raise ValueError("Reward pool exceeded")
 
-        amount = (
-            total_reward * REWARD_WEIGHTS[category] // 100
-        )
+    before = cumulative_rewards(previous)
+    after = cumulative_rewards(current)
 
-        remaining = (
-            REWARD_LIMITS[category]
-            - issued_rewards[category]
-        )
+    if issued_rewards != before:
+        raise ValueError("Invalid cumulative state")
 
-        rewards[category] = min(amount, remaining)
-
-    return rewards
+    return {
+        category: after[category] - before[category]
+        for category in REWARD_TYPES
+    }
 
 
 def validate_rewards(
@@ -115,6 +130,9 @@ def validate_rewards(
             raise ValueError("Reward limit exceeded")
 
     total = sum(rewards.values())
+
+    if total != expected_total_reward:
+        raise ValueError("Reward accounting mismatch")
 
     if total > 0:
         validate_issuance(
