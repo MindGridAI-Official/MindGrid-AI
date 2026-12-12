@@ -24,7 +24,7 @@ from block_time import (
 from merkle import merkle_root
 from emission_schedule import block_reward
 from rewards import calculate_rewards, REWARD_TYPES
-
+from reward_state import RewardState
 
 CHAIN_FILE = Path(__file__).with_name("mindgrid-chain.json")
 ZERO_HASH = "0" * 64
