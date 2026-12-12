@@ -39,7 +39,7 @@ class MindGridChain:
         self.balances = {}
         self.nonces = {}
         self.total_supply = 0
-
+        self.reward_state = RewardState()
         if self.path.exists():
             self.load()
         else:
