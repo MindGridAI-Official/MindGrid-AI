@@ -1,122 +1,207 @@
 
 import hashlib
 import json
-import time
+import re
 
-from wallet import create_wallet, sign_transaction, verify_transaction
-
-
-class MindGridChain:
-    def __init__(self):
-        self.chain = []
-        self.balances = {}
-        self.nonces = {}
-        self.create_block(
-            {"message": "MindGrid Chain Testnet Genesis"},
-            "0" * 64
-        )
-
-    def calculate_hash(self, block):
-        content = json.dumps(
-            {k: v for k, v in block.items() if k != "hash"},
-            sort_keys=True,
-            separators=(",", ":")
-        )
-        return hashlib.sha256(content.encode()).hexdigest()
-
-    def create_block(self, data, previous_hash=None):
-        if previous_hash is None:
-            previous_hash = self.chain[-1]["hash"]
-
-        block = {
-            "index": len(self.chain),
-            "timestamp": time.time(),
-            "data": data,
-            "previous_hash": previous_hash
-        }
-        block["hash"] = self.calculate_hash(block)
-        self.chain.append(block)
-        return block
-
-    def validate_chain(self):
-        for index, block in enumerate(self.chain):
-            if block["hash"] != self.calculate_hash(block):
-                return False
-            if index == 0:
-                if block["previous_hash"] != "0" * 64:
-                    return False
-            elif block["previous_hash"] != self.chain[index - 1]["hash"]:
-                return False
-        return True
-
-    def test_fund(self, address, amount):
-        if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
-            raise ValueError("Invalid test funding")
-        self.balances[address] = self.balances.get(address, 0) + amount
-        self.create_block({
-            "type": "test_funding",
-            "recipient": address,
-            "amount": amount
-        })
-
-    def get_balance(self, address):
-        return self.balances.get(address, 0)
-
-    def transfer(self, tx):
-        if not verify_transaction(tx):
-            raise ValueError("Invalid signature")
-
-        sender = tx["sender"]
-        recipient = tx["recipient"]
-        amount = tx["amount"]
-        nonce = tx["nonce"]
-
-        if not isinstance(recipient, str) or not recipient.startswith("mgrd_test_") or len(recipient) != 50:
-            raise ValueError("Invalid recipient")
-
-        expected_nonce = self.nonces.get(sender, 0)
-        if nonce != expected_nonce:
-            raise ValueError("Invalid or repeated nonce")
-
-        if self.get_balance(sender) < amount:
-            raise ValueError("Insufficient balance")
-
-        self.balances[sender] = self.get_balance(sender) - amount
-        self.balances[recipient] = self.get_balance(recipient) + amount
-        self.nonces[sender] = expected_nonce + 1
-
-        return self.create_block({
-            "type": "transfer",
-            "transaction": tx
-        })
+from pqcrypto.sign import ml_dsa_65
 
 
-if __name__ == "__main__":
-    chain = MindGridChain()
-    alice = create_wallet()
-    bob = create_wallet()
+NETWORK = "mindgrid-mainnet-v1"
+ALGORITHM = "ML-DSA-65"
+MAX_SUPPLY = 1_000_000_000
+DECIMALS = 8
+MAX_AMOUNT = MAX_SUPPLY * 10**DECIMALS
 
-    chain.test_fund(alice["address"], 1000)
+ADDRESS_PATTERN = re.compile(r"mgrd1[0-9a-f]{64}")
 
-    print("MindGrid Chain Testnet")
-    print("Alice before:", chain.get_balance(alice["address"]))
-    print("Bob before:", chain.get_balance(bob["address"]))
 
-    tx = sign_transaction(alice, bob["address"], 100, 0)
-    chain.transfer(tx)
+def canonical(data):
+    return json.dumps(
+        data,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False
+    ).encode("utf-8")
 
-    print("Alice after:", chain.get_balance(alice["address"]))
-    print("Bob after:", chain.get_balance(bob["address"]))
 
-    assert chain.get_balance(alice["address"]) == 900
-    assert chain.get_balance(bob["address"]) == 100
+def valid_address(address):
+    return (
+        isinstance(address, str)
+        and ADDRESS_PATTERN.fullmatch(address) is not None
+    )
 
+
+def decode_hex(value, size):
+    if not isinstance(value, str):
+        raise ValueError("Invalid hexadecimal value")
+
+    if len(value) != size * 2:
+        raise ValueError("Invalid cryptographic size")
+
+    if re.fullmatch(r"[0-9a-f]+", value) is None:
+        raise ValueError("Invalid hexadecimal encoding")
+
+    return bytes.fromhex(value)
+
+
+def derive_address(public_key):
+    if len(public_key) != ml_dsa_65.PUBLIC_KEY_SIZE:
+        raise ValueError("Invalid public key")
+
+    digest = hashlib.sha3_256(
+        b"MindGrid:ML-DSA-65:address:v1:" + public_key
+    ).hexdigest()
+
+    return "mgrd1" + digest
+
+
+def create_wallet():
+    public_key, private_key = ml_dsa_65.generate_keypair()
+
+    return {
+        "network": NETWORK,
+        "algorithm": ALGORITHM,
+        "address": derive_address(public_key),
+        "public_key": public_key.hex(),
+        "private_key": private_key.hex()
+    }
+
+
+def transaction_message(sender, recipient, amount, nonce):
+    if not valid_address(sender):
+        raise ValueError("Invalid sender")
+
+    if not valid_address(recipient):
+        raise ValueError("Invalid recipient")
+
+    if type(amount) is not int or not 0 < amount <= MAX_AMOUNT:
+        raise ValueError("Invalid amount")
+
+    if type(nonce) is not int or not 0 <= nonce < 2**64:
+        raise ValueError("Invalid nonce")
+
+    return canonical({
+        "network": NETWORK,
+        "algorithm": ALGORITHM,
+        "version": 1,
+        "sender": sender,
+        "recipient": recipient,
+        "amount": amount,
+        "nonce": nonce
+    })
+
+
+def sign_transaction(wallet, recipient, amount, nonce):
+    if wallet["network"] != NETWORK:
+        raise ValueError("Wrong network")
+
+    if wallet["algorithm"] != ALGORITHM:
+        raise ValueError("Wrong signature algorithm")
+
+    public_key = decode_hex(
+        wallet["public_key"],
+        ml_dsa_65.PUBLIC_KEY_SIZE
+    )
+
+    private_key = decode_hex(
+        wallet["private_key"],
+        ml_dsa_65.SECRET_KEY_SIZE
+    )
+
+    sender = derive_address(public_key)
+
+    if sender != wallet["address"]:
+        raise ValueError("Wallet address mismatch")
+
+    message = transaction_message(
+        sender, recipient, amount, nonce
+    )
+
+    signature = ml_dsa_65.sign(private_key, message)
+
+    if not ml_dsa_65.verify(public_key, message, signature):
+        raise ValueError("Wallet key mismatch")
+
+    return {
+        "network": NETWORK,
+        "algorithm": ALGORITHM,
+        "version": 1,
+        "sender": sender,
+        "recipient": recipient,
+        "amount": amount,
+        "nonce": nonce,
+        "public_key": public_key.hex(),
+        "signature": signature.hex()
+    }
+
+
+def verify_transaction(transaction):
     try:
-        chain.transfer(tx)
-        raise AssertionError("Replay was accepted")
-    except ValueError:
-        print("Replay protection: OK")
+        required = {
+            "network",
+            "algorithm",
+            "version",
+            "sender",
+            "recipient",
+            "amount",
+            "nonce",
+            "public_key",
+            "signature"
+        }
 
-    assert chain.validate_chain()
-    print("Chain valid: True")
-    print("Transfer test: PASSED")
+        if not isinstance(transaction, dict):
+            return False
+
+        if set(transaction) != required:
+            return False
+
+        if transaction["network"] != NETWORK:
+            return False
+
+        if transaction["algorithm"] != ALGORITHM:
+            return False
+
+        if type(transaction["version"]) is not int:
+            return False
+
+        if transaction["version"] != 1:
+            return False
+
+        public_key = decode_hex(
+            transaction["public_key"],
+            ml_dsa_65.PUBLIC_KEY_SIZE
+        )
+
+        signature = decode_hex(
+            transaction["signature"],
+            ml_dsa_65.SIGNATURE_SIZE
+        )
+
+        if derive_address(public_key) != transaction["sender"]:
+            return False
+
+        message = transaction_message(
+            transaction["sender"],
+            transaction["recipient"],
+            transaction["amount"],
+            transaction["nonce"]
+        )
+
+        return ml_dsa_65.verify(
+            public_key,
+            message,
+            signature
+        )
+
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return False
+
+
+def transaction_id(transaction):
+    if not verify_transaction(transaction):
+        raise ValueError("Invalid transaction")
+
+    return hashlib.sha3_256(
+        canonical(transaction)
+    ).hexdigest()
