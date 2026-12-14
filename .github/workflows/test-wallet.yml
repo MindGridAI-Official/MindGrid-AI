@@ -92,9 +92,6 @@ jobs:
               assert chain.get_balance(sender_address) == first_reward
               assert chain.get_total_supply() == first_reward
 
-              print("FIRST BLOCK VERIFIED")
-              print("MINING REWARD:", first_reward / UNIT)
-
               amount = 10 * UNIT
 
               assert first_reward >= amount
@@ -155,7 +152,6 @@ jobs:
               second_block = mine(miner)
 
               assert chain.get_height() == 2
-
               assert transaction in second_block["transactions"]
 
               assert chain.get_balance(
@@ -171,9 +167,7 @@ jobs:
               )
 
               assert chain.get_nonce(sender_address) == nonce + 1
-
               assert miner.pending_transactions() == 0
-
               assert chain.validate_chain()
 
               try:
@@ -208,14 +202,158 @@ jobs:
 
               print("TRANSACTION ID:", txid)
               print("TRANSFER:", amount / UNIT, "MGRD")
-              print("SENDER BALANCE:",
-                    restored.get_balance(sender_address) / UNIT)
-              print("RECIPIENT BALANCE:",
-                    restored.get_balance(recipient_address) / UNIT)
-              print("TOTAL SUPPLY:",
-                    restored.get_total_supply() / UNIT)
               print("TRANSACTION VERIFIED")
               print("STORAGE VERIFIED")
               print("EMISSION VERIFIED")
-              print("ALL CHECKS PASSED")
+          PY
+
+      - name: Verify P2P and blockchain synchronization
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import asyncio
+          import tempfile
+          from pathlib import Path
+
+          from wallet import create_wallet, DECIMALS
+          from node import MindGridNode
+          from p2p import MindGridP2P
+          from sync import MindGridSync
+
+          async def mine(node):
+
+              for attempt in range(10):
+
+                  block = await asyncio.to_thread(
+                      node.mine_block
+                  )
+
+                  if block is not None:
+                      return block
+
+              raise RuntimeError("Mining failed")
+
+          async def main():
+
+              wallet = create_wallet()
+              address = wallet["address"]
+
+              with tempfile.TemporaryDirectory() as directory:
+
+                  root = Path(directory)
+
+                  node_a = MindGridNode(
+                      root / "node_a.json",
+                      mining_address=address
+                  )
+
+                  node_b = MindGridNode(
+                      root / "node_b.json"
+                  )
+
+                  assert node_a.chain.get_height() == 0
+                  assert node_b.chain.get_height() == 0
+
+                  await mine(node_a)
+                  await mine(node_a)
+
+                  assert node_a.chain.get_height() == 2
+                  assert node_a.validate()
+
+                  p2p_a = MindGridP2P(node_a)
+                  p2p_b = MindGridP2P(node_b)
+
+                  server = await p2p_a.start(
+                      host="127.0.0.1",
+                      port=0
+                  )
+
+                  port = server.sockets[0].getsockname()[1]
+
+                  try:
+
+                      sync_b = MindGridSync(p2p_b)
+
+                      result = await sync_b.synchronize(
+                          "127.0.0.1",
+                          port
+                      )
+
+                      assert result["downloaded"] == 2
+                      assert result["status"] == "synchronized"
+
+                      assert node_b.chain.get_height() == 2
+
+                      assert (
+                          node_a.get_status()["latest_hash"]
+                          == node_b.get_status()["latest_hash"]
+                      )
+
+                      assert (
+                          node_a.chain.get_total_supply()
+                          == node_b.chain.get_total_supply()
+                      )
+
+                      assert (
+                          node_a.get_balance(address)
+                          == node_b.get_balance(address)
+                      )
+
+                      assert node_b.validate()
+
+                      print("P2P CONNECTION VERIFIED")
+                      print("TWO BLOCKS SYNCHRONIZED")
+
+                      await mine(node_a)
+
+                      result = await sync_b.synchronize(
+                          "127.0.0.1",
+                          port
+                      )
+
+                      assert result["downloaded"] == 1
+                      assert node_b.chain.get_height() == 3
+
+                      assert (
+                          node_a.get_status()["latest_hash"]
+                          == node_b.get_status()["latest_hash"]
+                      )
+
+                      assert (
+                          node_a.get_emission_status()
+                          == node_b.get_emission_status()
+                      )
+
+                      assert node_a.validate()
+                      assert node_b.validate()
+
+                      restored = MindGridNode(
+                          root / "node_b.json"
+                      )
+
+                      assert restored.chain.get_height() == 3
+                      assert restored.validate()
+
+                      assert (
+                          restored.get_balance(address)
+                          == node_a.get_balance(address)
+                      )
+
+                      print("INCREMENTAL SYNC VERIFIED")
+                      print("NODE A HEIGHT:", node_a.chain.get_height())
+                      print("NODE B HEIGHT:", node_b.chain.get_height())
+                      print("BALANCE:",
+                            node_b.chain.get_balance(address)
+                            / 10**DECIMALS,
+                            "MGRD")
+                      print("BLOCKCHAIN HASHES MATCH")
+                      print("NODE STORAGE VERIFIED")
+                      print("ALL CHECKS PASSED")
+
+                  finally:
+
+                      await p2p_b.stop()
+                      await p2p_a.stop()
+
+          asyncio.run(main())
           PY
