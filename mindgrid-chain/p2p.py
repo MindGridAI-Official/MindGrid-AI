@@ -1,0 +1,350 @@
+
+import asyncio
+import json
+import time
+
+from wallet import NETWORK, canonical
+from consensus import PROTOCOL_VERSION
+
+
+DEFAULT_PORT = 18444
+MAX_MESSAGE_BYTES = 4_194_304
+MAX_PEERS = 32
+MESSAGE_TIMEOUT = 30
+
+
+class MindGridP2P:
+
+    def __init__(self, node):
+
+        self.node = node
+        self.server = None
+        self.peers = {}
+        self.lock = asyncio.Lock()
+
+    def create_message(self, message_type, payload):
+
+        return {
+            "network": NETWORK,
+            "version": PROTOCOL_VERSION,
+            "type": message_type,
+            "payload": payload
+        }
+
+    async def send_message(
+        self,
+        writer,
+        message_type,
+        payload
+    ):
+
+        message = self.create_message(
+            message_type,
+            payload
+        )
+
+        data = canonical(message)
+
+        if len(data) > MAX_MESSAGE_BYTES:
+            raise ValueError("Message too large")
+
+        writer.write(
+            len(data).to_bytes(4, "big") + data
+        )
+
+        await asyncio.wait_for(
+            writer.drain(),
+            timeout=MESSAGE_TIMEOUT
+        )
+
+    async def read_message(self, reader):
+
+        header = await asyncio.wait_for(
+            reader.readexactly(4),
+            timeout=MESSAGE_TIMEOUT
+        )
+
+        size = int.from_bytes(header, "big")
+
+        if not 0 < size <= MAX_MESSAGE_BYTES:
+            raise ValueError("Invalid message size")
+
+        data = await asyncio.wait_for(
+            reader.readexactly(size),
+            timeout=MESSAGE_TIMEOUT
+        )
+
+        message = json.loads(data)
+
+        if not isinstance(message, dict):
+            raise ValueError("Invalid message")
+
+        if set(message) != {
+            "network",
+            "version",
+            "type",
+            "payload"
+        }:
+            raise ValueError("Invalid message fields")
+
+        if message["network"] != NETWORK:
+            raise ValueError("Wrong network")
+
+        if message["version"] != PROTOCOL_VERSION:
+            raise ValueError("Wrong protocol version")
+
+        return message
+
+    async def handshake(self, reader, writer):
+
+        await self.send_message(
+            writer,
+            "hello",
+            self.node.get_status()
+        )
+
+        message = await self.read_message(reader)
+
+        if message["type"] != "hello":
+            raise ValueError("Handshake required")
+
+        status = message["payload"]
+
+        if not isinstance(status, dict):
+            raise ValueError("Invalid peer status")
+
+        local = self.node.get_status()
+
+        if status.get("genesis_hash") != local["genesis_hash"]:
+            raise ValueError("Genesis mismatch")
+
+        return status
+
+    async def handle_message(self, writer, message):
+
+        kind = message["type"]
+        payload = message["payload"]
+
+        if kind == "ping":
+
+            await self.send_message(
+                writer,
+                "pong",
+                {"time": int(time.time())}
+            )
+
+        elif kind == "get_status":
+
+            await self.send_message(
+                writer,
+                "status",
+                self.node.get_status()
+            )
+
+        elif kind == "get_block":
+
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid block request")
+
+            height = payload["height"]
+
+            block = self.node.get_block(height)
+
+            await self.send_message(
+                writer,
+                "block_response",
+                block
+            )
+
+        elif kind == "transaction":
+
+            txid = await asyncio.to_thread(
+                self.node.submit_transaction,
+                payload
+            )
+
+            await self.send_message(
+                writer,
+                "transaction_accepted",
+                {"txid": txid}
+            )
+
+        elif kind == "block":
+
+            block_hash = await asyncio.to_thread(
+                self.node.submit_block,
+                payload
+            )
+
+            await self.send_message(
+                writer,
+                "block_accepted",
+                {"hash": block_hash}
+            )
+
+        elif kind in {
+            "pong",
+            "status",
+            "block_response",
+            "transaction_accepted",
+            "block_accepted"
+        }:
+
+            return
+
+        else:
+
+            raise ValueError("Unsupported message")
+
+    async def handle_peer(self, reader, writer):
+
+        registered = False
+
+        try:
+
+            async with self.lock:
+
+                if len(self.peers) >= MAX_PEERS:
+                    return
+
+                self.peers[writer] = None
+                registered = True
+
+            status = await self.handshake(
+                reader,
+                writer
+            )
+
+            async with self.lock:
+
+                self.peers[writer] = status
+
+            while True:
+
+                message = await self.read_message(
+                    reader
+                )
+
+                await self.handle_message(
+                    writer,
+                    message
+                )
+
+        except (
+            asyncio.TimeoutError,
+            asyncio.IncompleteReadError,
+            ConnectionError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError
+        ):
+
+            pass
+
+        finally:
+
+            if registered:
+
+                async with self.lock:
+
+                    self.peers.pop(writer, None)
+
+            writer.close()
+
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+    async def start(
+        self,
+        host="127.0.0.1",
+        port=DEFAULT_PORT
+    ):
+
+        if self.server is not None:
+            raise RuntimeError("Server already running")
+
+        self.server = await asyncio.start_server(
+            self.handle_peer,
+            host,
+            port
+        )
+
+        return self.server
+
+    async def connect(self, host, port=DEFAULT_PORT):
+
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port),
+            timeout=MESSAGE_TIMEOUT
+        )
+
+        await self.handle_peer(reader, writer)
+
+    async def broadcast(self, message_type, payload):
+
+        if message_type not in {
+            "block",
+            "transaction"
+        }:
+            raise ValueError("Invalid broadcast type")
+
+        async with self.lock:
+
+            writers = [
+                writer
+                for writer, status in self.peers.items()
+                if status is not None
+            ]
+
+        for writer in writers:
+
+            try:
+
+                await self.send_message(
+                    writer,
+                    message_type,
+                    payload
+                )
+
+            except (
+                ConnectionError,
+                asyncio.TimeoutError,
+                OSError
+            ):
+
+                writer.close()
+
+    async def peer_count(self):
+
+        async with self.lock:
+
+            return sum(
+                status is not None
+                for status in self.peers.values()
+            )
+
+    async def stop(self):
+
+        if self.server is not None:
+
+            self.server.close()
+            await self.server.wait_closed()
+            self.server = None
+
+        async with self.lock:
+
+            writers = list(self.peers)
+
+        for writer in writers:
+
+            writer.close()
+
+        for writer in writers:
+
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
