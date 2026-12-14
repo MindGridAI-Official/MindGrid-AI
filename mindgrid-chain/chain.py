@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from wallet import (
@@ -32,6 +33,7 @@ from rewards import available_rewards
 from reward_state import RewardState
 from reward_claims import validate_claims
 from reward_proofs import verify_reward_proof
+from fork_choice import MindGridForkChoice
 
 from issuance import (
     validate_scheduled_issuance,
@@ -58,6 +60,8 @@ class MindGridChain:
         self.nonces = {}
         self.total_supply = 0
         self.reward_state = RewardState()
+
+        self.fork_choice = MindGridForkChoice(self)
 
         if self.path.exists():
             self.load()
@@ -323,6 +327,40 @@ class MindGridChain:
 
             return True
 
+    def _commit_chain(self, candidate, state):
+
+        balances, nonces, supply, rewards = state
+
+        previous_state = (
+            self.chain,
+            self.balances,
+            self.nonces,
+            self.total_supply,
+            self.reward_state
+        )
+
+        self.chain = candidate
+        self.balances = balances
+        self.nonces = nonces
+        self.total_supply = supply
+        self.reward_state = rewards
+
+        try:
+
+            self.save()
+
+        except Exception:
+
+            (
+                self.chain,
+                self.balances,
+                self.nonces,
+                self.total_supply,
+                self.reward_state
+            ) = previous_state
+
+            raise
+
     def add_block(self, block, network_time):
 
         with self.lock:
@@ -336,41 +374,69 @@ class MindGridChain:
 
             candidate = self.chain + [block]
 
-            balances, nonces, supply, rewards = (
-                self.replay(candidate)
-            )
+            state = self.replay(candidate)
 
-            previous_state = (
-                self.chain,
-                self.balances,
-                self.nonces,
-                self.total_supply,
-                self.reward_state
-            )
-
-            self.chain = candidate
-            self.balances = balances
-            self.nonces = nonces
-            self.total_supply = supply
-            self.reward_state = rewards
-
-            try:
-
-                self.save()
-
-            except Exception:
-
-                (
-                    self.chain,
-                    self.balances,
-                    self.nonces,
-                    self.total_supply,
-                    self.reward_state
-                ) = previous_state
-
-                raise
+            self._commit_chain(candidate, state)
 
             return block["hash"]
+
+    def evaluate_chain(self, candidate):
+
+        with self.lock:
+
+            return self.fork_choice.evaluate(
+                candidate
+            )
+
+    def replace_chain(self, candidate, network_time=None):
+
+        candidate = copy.deepcopy(candidate)
+
+        if network_time is None:
+            network_time = int(time.time())
+
+        with self.lock:
+
+            if not isinstance(candidate, list) or not candidate:
+                raise ValueError("Invalid candidate chain")
+
+            for block in candidate[1:]:
+
+                validate_live_block_time(
+                    block["header"]["timestamp"],
+                    network_time
+                )
+
+            decision = self.fork_choice.evaluate(
+                candidate
+            )
+
+            if not decision["preferred"]:
+
+                return {
+                    **decision,
+                    "replaced": False,
+                    "status": "local_chain_retained"
+                }
+
+            ancestor = decision["common_ancestor"]
+
+            orphaned_blocks = copy.deepcopy(
+                self.chain[ancestor + 1:]
+            )
+
+            state = self.replay(candidate)
+
+            self._commit_chain(candidate, state)
+
+            return {
+                **decision,
+                "replaced": True,
+                "status": "chain_replaced",
+                "height": self.get_height(),
+                "latest_hash": self.chain[-1]["hash"],
+                "orphaned_blocks": orphaned_blocks
+            }
 
     def get_balance(self, address):
 
