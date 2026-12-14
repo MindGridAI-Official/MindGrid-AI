@@ -194,6 +194,24 @@ class MindGridP2P:
                 response_type = "block_accepted"
                 response = {"hash": result}
 
+            elif kind == "network_vote":
+                if set(payload) != {"context", "vote"}:
+                    raise ValueError("Invalid network vote payload")
+                if not isinstance(payload["context"], dict) or not isinstance(payload["vote"], dict):
+                    raise ValueError("Invalid network vote fields")
+                result = await asyncio.to_thread(
+                    self.node.submit_network_vote,
+                    payload["context"], payload["vote"]
+                )
+                if result["finalized"]:
+                    # The certificate is already stored by the node.
+                    # Send it to all peers, including the vote sender.
+                    await self.broadcast("network_checkpoint", result["certificate"])
+                if not result["added"]:
+                    return result
+                response_type = "network_vote_accepted"
+                response = {"finalized": result["finalized"]}
+
             elif kind == "network_checkpoint":
 
                 result = await asyncio.to_thread(
@@ -216,11 +234,12 @@ class MindGridP2P:
             async with self.lock:
                 self.remember_message(identifier)
 
-            await self.broadcast(
-                kind,
-                payload,
-                exclude=writer
-            )
+            if kind != "network_vote" or not result["finalized"]:
+                await self.broadcast(
+                    kind,
+                    payload,
+                    exclude=writer
+                )
 
             if writer is not None:
 
@@ -309,13 +328,15 @@ class MindGridP2P:
                 {"height": height, "certificate": certificate}
             )
 
-        elif kind in {"transaction", "block", "network_checkpoint"}:
+        elif kind in {"transaction", "block", "network_checkpoint", "network_vote"}:
 
-            await self.accept_and_relay(
-                writer,
-                kind,
-                payload
-            )
+            try:
+                await self.accept_and_relay(writer, kind, payload)
+            except ValueError:
+                if kind != "network_vote":
+                    raise
+                # Votes may arrive after a checkpoint or a reorganization.
+                return
 
         elif kind in {
             "pong",
@@ -324,6 +345,7 @@ class MindGridP2P:
             "checkpoint_response",
             "network_checkpoint_response",
             "network_checkpoint_accepted",
+            "network_vote_accepted",
             "transaction_accepted",
             "block_accepted"
         }:
@@ -456,7 +478,8 @@ class MindGridP2P:
         if message_type not in {
             "block",
             "transaction",
-            "network_checkpoint"
+            "network_checkpoint",
+            "network_vote"
         }:
             raise ValueError("Invalid broadcast type")
 
@@ -511,6 +534,11 @@ class MindGridP2P:
 
         return await self.accept_and_relay(
             None, "network_checkpoint", certificate
+        )
+
+    async def publish_network_vote(self, context, vote):
+        return await self.accept_and_relay(
+            None, "network_vote", {"context": context, "vote": vote}
         )
 
     async def mine_and_broadcast(self):
