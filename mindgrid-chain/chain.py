@@ -14,17 +14,29 @@ from wallet import (
     verify_transaction
 )
 
-from consensus import calculate_block_hash
+from consensus import (
+    PROTOCOL_VERSION,
+    calculate_block_hash
+)
+
 from block import validate_block
 from difficulty import expected_target, INITIAL_TARGET
+
 from block_time import (
     validate_block_time,
     validate_live_block_time
 )
+
 from merkle import merkle_root
-from emission_schedule import block_reward
-from rewards import calculate_rewards
+from rewards import available_rewards
 from reward_state import RewardState
+from reward_claims import validate_claims
+from reward_proofs import verify_reward_proof
+
+from issuance import (
+    validate_scheduled_issuance,
+    emission_status
+)
 
 
 CHAIN_FILE = Path(__file__).with_name(
@@ -56,7 +68,7 @@ class MindGridChain:
 
         header = {
             "network": NETWORK,
-            "version": 1,
+            "version": PROTOCOL_VERSION,
             "height": 0,
             "previous_hash": ZERO_HASH,
             "timestamp": 0,
@@ -64,12 +76,14 @@ class MindGridChain:
             "target": INITIAL_TARGET,
             "nonce": 0,
             "transactions_root": merkle_root([]),
+            "rewards_root": merkle_root([]),
             "total_supply": 0
         }
 
         return {
             "header": header,
             "transactions": [],
+            "reward_claims": [],
             "total_supply": 0,
             "hash": calculate_block_hash(header)
         }
@@ -113,6 +127,69 @@ class MindGridChain:
         )
 
         nonces[sender] = nonce + 1
+
+    @staticmethod
+    def apply_rewards(
+        block,
+        balances,
+        reward_state,
+        target
+    ):
+
+        header = block["header"]
+        height = header["height"]
+        claims = block["reward_claims"]
+
+        available = available_rewards(
+            height,
+            reward_state.issued_rewards
+        )
+
+        seen, totals = validate_claims(
+            claims,
+            available,
+            height,
+            reward_state.used_proofs
+        )
+
+        validate_scheduled_issuance(
+            height,
+            totals,
+            reward_state.issued,
+            reward_state.issued_rewards
+        )
+
+        proof_ids = []
+
+        for claim in claims:
+
+            verify_reward_proof(
+                claim,
+                header,
+                target,
+                available
+            )
+
+            proof_ids.append(claim["proof_id"])
+
+        candidate = reward_state.prepare_reward_update(
+            totals,
+            proof_ids
+        )
+
+        if candidate.used_proofs != seen:
+            raise ValueError("Proof history mismatch")
+
+        for claim in claims:
+
+            recipient = claim["recipient"]
+            amount = claim["amount"]
+
+            balances[recipient] = (
+                balances.get(recipient, 0) + amount
+            )
+
+        return candidate
 
     def replay(self, blocks):
 
@@ -158,6 +235,15 @@ class MindGridChain:
                     nonces
                 )
 
+            reward_state = self.apply_rewards(
+                block,
+                balances,
+                reward_state,
+                target
+            )
+
+            supply = reward_state.total_issued()
+
             if block["total_supply"] != supply:
                 raise ValueError("Unauthorized issuance")
 
@@ -167,9 +253,6 @@ class MindGridChain:
             if sum(balances.values()) != supply:
                 raise ValueError("Balance integrity failure")
 
-            if reward_state.total_issued() != supply:
-                raise ValueError("Reward accounting mismatch")
-
             headers.append(header)
 
         reward_state.validate()
@@ -178,8 +261,8 @@ class MindGridChain:
 
     def scheduled_reward(self, height, issued_rewards):
 
-        return calculate_rewards(
-            block_reward(height),
+        return available_rewards(
+            height,
             issued_rewards
         )
 
@@ -187,6 +270,16 @@ class MindGridChain:
 
         with self.lock:
             return self.reward_state.snapshot()
+
+    def get_emission_status(self):
+
+        with self.lock:
+
+            return emission_status(
+                self.get_height(),
+                self.reward_state.issued,
+                self.reward_state.issued_rewards
+            )
 
     def validate_chain(self):
 
@@ -226,9 +319,7 @@ class MindGridChain:
                 network_time
             )
 
-            candidate = self.chain + [block]
-
-            self.replay(candidate)
+            self.replay(self.chain + [block])
 
             return True
 
@@ -361,12 +452,11 @@ class MindGridChain:
             if not isinstance(payload, dict):
                 raise ValueError("Invalid storage")
 
-            fields = set(payload)
-
-            if fields not in (
-                {"network", "chain"},
-                {"network", "chain", "reward_state"}
-            ):
+            if set(payload) != {
+                "network",
+                "chain",
+                "reward_state"
+            }:
                 raise ValueError("Invalid storage format")
 
             if payload["network"] != NETWORK:
@@ -378,14 +468,12 @@ class MindGridChain:
                 self.replay(blocks)
             )
 
-            if "reward_state" in payload:
+            stored_rewards = RewardState.restore(
+                payload["reward_state"]
+            )
 
-                stored_rewards = RewardState.restore(
-                    payload["reward_state"]
-                )
-
-                if stored_rewards.snapshot() != rewards.snapshot():
-                    raise ValueError("Reward state integrity failure")
+            if stored_rewards.snapshot() != rewards.snapshot():
+                raise ValueError("Reward state integrity failure")
 
             self.chain = blocks
             self.balances = balances
