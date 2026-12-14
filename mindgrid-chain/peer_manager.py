@@ -3,12 +3,15 @@ import logging
 import random
 
 from p2p import DEFAULT_PORT
+from sync import MindGridSync
 
 
 MIN_RECONNECT_DELAY = 2
 MAX_RECONNECT_DELAY = 60
 MAX_MANAGED_PEERS = 16
 STABLE_CONNECTION_TIME = 60
+SYNC_INTERVAL = 15
+MAX_SYNC_ROUNDS = 10
 
 logger = logging.getLogger("mindgrid.peers")
 
@@ -18,8 +21,10 @@ class MindGridPeerManager:
     def __init__(self, p2p):
 
         self.p2p = p2p
+        self.sync = MindGridSync(p2p)
         self.tasks = {}
         self.running = False
+        self.sync_results = {}
 
     def validate_peer(self, host, port):
 
@@ -42,6 +47,69 @@ class MindGridPeerManager:
 
         return host, port
 
+    async def synchronize_peer(self, host, port):
+
+        peer = (host, port)
+
+        for _ in range(MAX_SYNC_ROUNDS):
+
+            if not self.running:
+                return
+
+            result = await self.sync.synchronize(
+                host,
+                port
+            )
+
+            self.sync_results[peer] = dict(result)
+
+            logger.info(
+                "Peer synchronization %s:%s: %s",
+                host,
+                port,
+                result
+            )
+
+            if result["status"] != "partial":
+                return result
+
+            await asyncio.sleep(0.1)
+
+        return self.sync_results.get(peer)
+
+    async def periodic_sync(self, host, port):
+
+        while self.running:
+
+            try:
+
+                await self.synchronize_peer(
+                    host,
+                    port
+                )
+
+            except asyncio.CancelledError:
+                raise
+
+            except (
+                ConnectionError,
+                asyncio.TimeoutError,
+                asyncio.IncompleteReadError,
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError
+            ) as error:
+
+                logger.warning(
+                    "Synchronization failed %s:%s: %s",
+                    host,
+                    port,
+                    error
+                )
+
+            await asyncio.sleep(SYNC_INTERVAL)
+
     async def maintain_connection(self, host, port):
 
         delay = MIN_RECONNECT_DELAY
@@ -50,6 +118,7 @@ class MindGridPeerManager:
         while self.running:
 
             started = loop.time()
+            sync_task = None
 
             try:
 
@@ -59,13 +128,16 @@ class MindGridPeerManager:
                     port
                 )
 
+                sync_task = asyncio.create_task(
+                    self.periodic_sync(host, port)
+                )
+
                 await self.p2p.connect(
                     host,
                     port
                 )
 
             except asyncio.CancelledError:
-
                 raise
 
             except (
@@ -81,6 +153,17 @@ class MindGridPeerManager:
                     port,
                     error
                 )
+
+            finally:
+
+                if sync_task is not None:
+
+                    sync_task.cancel()
+
+                    await asyncio.gather(
+                        sync_task,
+                        return_exceptions=True
+                    )
 
             if not self.running:
                 break
@@ -153,6 +236,8 @@ class MindGridPeerManager:
             return_exceptions=True
         )
 
+        self.sync_results.pop(peer, None)
+
         return True
 
     def get_peers(self):
@@ -161,7 +246,13 @@ class MindGridPeerManager:
             {
                 "host": host,
                 "port": port,
-                "task_running": not task.done()
+                "task_running": not task.done(),
+                "last_sync": dict(
+                    self.sync_results.get(
+                        (host, port),
+                        {}
+                    )
+                )
             }
             for (host, port), task
             in self.tasks.items()
@@ -193,3 +284,5 @@ class MindGridPeerManager:
                 *tasks,
                 return_exceptions=True
             )
+
+        self.sync_results.clear()
