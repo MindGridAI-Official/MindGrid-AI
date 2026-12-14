@@ -6,8 +6,9 @@ import threading
 from chain import MindGridChain
 from mempool import MindGridMempool
 from miner import MindGridMiner
-from wallet import NETWORK, valid_address
+from wallet import NETWORK, valid_address, transaction_id
 from consensus import PROTOCOL_VERSION
+from fork_choice import cumulative_work
 
 
 class MindGridNode:
@@ -63,6 +64,58 @@ class MindGridNode:
             )
 
             return block_hash
+
+    def submit_chain(self, candidate):
+
+        candidate = copy.deepcopy(candidate)
+
+        with self.chain.lock:
+
+            decision = self.chain.replace_chain(
+                candidate,
+                int(time.time())
+            )
+
+            if not decision["replaced"]:
+                return decision
+
+            confirmed = [
+                tx
+                for block in self.chain.chain[1:]
+                for tx in block["transactions"]
+            ]
+
+            confirmed_ids = {
+                transaction_id(tx)
+                for tx in confirmed
+            }
+
+            self.mempool.remove_confirmed(confirmed)
+
+            restored = 0
+            rejected = 0
+
+            for block in decision["orphaned_blocks"]:
+
+                for tx in block["transactions"]:
+
+                    if transaction_id(tx) in confirmed_ids:
+                        continue
+
+                    try:
+
+                        self.mempool.add_transaction(tx)
+                        restored += 1
+
+                    except (ValueError, TypeError, KeyError):
+
+                        rejected += 1
+
+            return {
+                **decision,
+                "restored_transactions": restored,
+                "rejected_transactions": rejected
+            }
 
     def mine_block(self):
 
@@ -146,6 +199,7 @@ class MindGridNode:
                 "latest_hash": self.chain.chain[-1]["hash"],
                 "genesis_hash": self.chain.chain[0]["hash"],
                 "total_supply": self.chain.get_total_supply(),
+                "cumulative_work": cumulative_work(self.chain.chain),
                 "pending_transactions": self.mempool.size(),
                 "uptime": int(time.time()) - self.started_at
             }
