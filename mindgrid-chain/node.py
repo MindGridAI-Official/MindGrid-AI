@@ -1,4 +1,3 @@
-
 import copy
 import time
 import threading
@@ -6,9 +5,10 @@ import threading
 from chain import MindGridChain
 from mempool import MindGridMempool
 from miner import MindGridMiner
-from wallet import NETWORK, valid_address, transaction_id
+from wallet import NETWORK, valid_address
 from consensus import PROTOCOL_VERSION
 from fork_choice import cumulative_work
+from stake_transaction import verify_stake_transaction
 
 
 class MindGridNode:
@@ -43,6 +43,15 @@ class MindGridNode:
             )
 
     def submit_transaction(self, transaction):
+
+        return self.mempool.add_transaction(
+            transaction
+        )
+
+    def submit_stake_transaction(self, transaction):
+
+        if not verify_stake_transaction(transaction):
+            raise ValueError("Invalid stake transaction")
 
         return self.mempool.add_transaction(
             transaction
@@ -86,7 +95,7 @@ class MindGridNode:
             ]
 
             confirmed_ids = {
-                transaction_id(tx)
+                self.mempool.operation_id(tx)
                 for tx in confirmed
             }
 
@@ -99,16 +108,22 @@ class MindGridNode:
 
                 for tx in block["transactions"]:
 
-                    if transaction_id(tx) in confirmed_ids:
-                        continue
-
                     try:
+
+                        txid = self.mempool.operation_id(tx)
+
+                        if txid in confirmed_ids:
+                            continue
 
                         self.mempool.add_transaction(tx)
                         restored += 1
 
-                    except (ValueError, TypeError, KeyError):
-
+                    except (
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        OverflowError
+                    ):
                         rejected += 1
 
             return {
@@ -120,7 +135,6 @@ class MindGridNode:
     def mine_block(self):
 
         with self.lock:
-
             miner = self.miner
 
         if miner is None:
@@ -148,6 +162,63 @@ class MindGridNode:
                 "pending": self.mempool.get_pending_balance(address),
                 "nonce": self.chain.get_nonce(address),
                 "pending_nonce": self.mempool.get_pending_nonce(address)
+            }
+
+    def get_stake(self, address):
+
+        if not valid_address(address):
+            raise ValueError("Invalid address")
+
+        with self.chain.lock:
+
+            state = self.chain.stake_state
+            height = self.chain.get_height()
+
+            entries = copy.deepcopy(
+                state.unbonding.get(address, [])
+            )
+
+            active = state.get_active_stake(address)
+
+            unbonding = sum(
+                entry["amount"]
+                for entry in entries
+            )
+
+            return {
+                "address": address,
+                "height": height,
+                "active_stake": active,
+                "pending_stake": self.mempool.get_pending_stake(address),
+                "unbonding": unbonding,
+                "total_locked": active + unbonding,
+                "releasable": state.get_releasable(
+                    address,
+                    height
+                ),
+                "unbonding_entries": entries
+            }
+
+    def get_validators(self):
+
+        with self.chain.lock:
+
+            return self.chain.stake_state.get_active_validators()
+
+    def get_staking_status(self):
+
+        with self.chain.lock:
+
+            state = self.chain.stake_state
+
+            return {
+                "height": self.chain.get_height(),
+                "active_validators": len(
+                    state.get_active_validators()
+                ),
+                "total_active": state.get_total_active(),
+                "total_unbonding": state.get_total_unbonding(),
+                "total_locked": state.get_total_locked()
             }
 
     def get_block(self, height):
