@@ -508,3 +508,68 @@ jobs:
 
           asyncio.run(main())
           PY
+
+      - name: Verify automatic peer reconnection
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import asyncio
+          import tempfile
+          from pathlib import Path
+          from node import MindGridNode
+          from p2p import MindGridP2P
+          from peer_manager import MindGridPeerManager
+          from wallet import create_wallet
+
+          async def wait_for(check):
+              async with asyncio.timeout(20):
+                  while not await check():
+                      await asyncio.sleep(0.05)
+
+          async def main():
+              with tempfile.TemporaryDirectory() as directory:
+                  root = Path(directory)
+                  a = MindGridNode(root / 'a.json', mining_address=create_wallet()['address'])
+                  b = MindGridNode(root / 'b.json')
+                  pa, pb = MindGridP2P(a), MindGridP2P(b)
+                  manager = MindGridPeerManager(pb)
+                  try:
+                      server = await pa.start(host='127.0.0.1', port=0)
+                      port = server.sockets[0].getsockname()[1]
+                      await manager.start()
+                      assert await manager.add_peer('127.0.0.1', port)
+                      assert not await manager.add_peer('127.0.0.1', port)
+                      async def connected():
+                          return await pa.peer_count() == 1 and await pb.peer_count() == 1
+                      async def disconnected():
+                          return await pa.peer_count() == 0 and await pb.peer_count() == 0
+                      await wait_for(connected)
+                      print('INITIAL CONNECTION VERIFIED')
+                      await pa.stop()
+                      await wait_for(disconnected)
+                      print('DISCONNECTION VERIFIED')
+                      await asyncio.sleep(3)
+                      await pa.start(host='127.0.0.1', port=port)
+                      await wait_for(connected)
+                      print('AUTOMATIC RECONNECTION VERIFIED')
+                      for _ in range(3):
+                          block = await pa.mine_and_broadcast()
+                          if block is not None:
+                              break
+                      else:
+                          raise RuntimeError('Mining failed')
+                      async def received():
+                          return b.get_status()['latest_hash'] == block['hash']
+                      await wait_for(received)
+                      assert b.validate()
+                      print('BLOCK RELAY AFTER RECONNECTION VERIFIED')
+                      assert await manager.remove_peer('127.0.0.1', port)
+                      await wait_for(disconnected)
+                      assert not manager.get_peers()
+                      print('PEER REMOVAL VERIFIED')
+                  finally:
+                      await manager.stop()
+                      await asyncio.gather(pa.stop(), pb.stop())
+
+          asyncio.run(main())
+          PY
