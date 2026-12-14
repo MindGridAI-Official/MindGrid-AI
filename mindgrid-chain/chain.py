@@ -20,6 +20,7 @@ from consensus import (
     calculate_block_hash
 )
 
+from finality import prepare_certificate
 from block import validate_block
 from difficulty import expected_target, INITIAL_TARGET
 
@@ -64,6 +65,7 @@ class MindGridChain:
         self.reward_state = RewardState()
         self.stake_state = MindGridStakeState()
 
+        self._checkpoint = None
         self.fork_choice = MindGridForkChoice(self)
 
         if self.path.exists():
@@ -290,6 +292,51 @@ class MindGridChain:
         stakes.validate()
         return balances, nonces, supply, reward_state, stakes
 
+    def _validate_checkpoint(self, blocks, certificate):
+        if certificate is None:
+            return None
+        if not isinstance(certificate, dict):
+            raise ValueError("Invalid checkpoint")
+        height = certificate.get("height")
+        if type(height) is not int or not 1 <= height < len(blocks):
+            raise ValueError("Checkpoint height outside chain")
+        # Round zero only until a safe round-change protocol exists.
+        _, _, _, _, stakes = self.replay(blocks[:height])
+        return prepare_certificate(
+            certificate, stakes.get_active_validators(),
+            blocks[height]["hash"], height, 0
+        )
+
+    def _require_checkpoint(self, blocks):
+        if self._checkpoint is not None:
+            height = self._checkpoint["height"]
+            if len(blocks) <= height or blocks[height]["hash"] != self._checkpoint["block_hash"]:
+                raise ValueError("Candidate conflicts with local checkpoint")
+
+    def get_checkpoint(self):
+        with self.lock:
+            return copy.deepcopy(self._checkpoint)
+
+    def accept_checkpoint(self, certificate):
+        # Local checkpoint only; not a complete network finality protocol.
+        with self.lock:
+            if certificate is None:
+                raise ValueError("Missing certificate")
+            if not self.validate_chain():
+                raise ValueError("Invalid local chain")
+            prepared = self._validate_checkpoint(self.chain, copy.deepcopy(certificate))
+            previous = self._checkpoint
+            if previous is not None:
+                if prepared["height"] <= previous["height"]:
+                    return False
+            self._checkpoint = prepared
+            try:
+                self.save()
+            except Exception:
+                self._checkpoint = previous
+                raise
+            return True
+
     def scheduled_reward(self, height, issued_rewards):
 
         return available_rewards(
@@ -321,6 +368,8 @@ class MindGridChain:
                 balances, nonces, supply, rewards, stakes = (
                     self.replay(self.chain)
                 )
+
+                self._validate_checkpoint(self.chain, self._checkpoint)
 
                 return (
                     balances == self.balances
@@ -357,6 +406,7 @@ class MindGridChain:
 
     def _commit_chain(self, candidate, state):
 
+        self._require_checkpoint(candidate)
         balances, nonces, supply, rewards, stakes = state
 
         previous_state = (
@@ -415,6 +465,7 @@ class MindGridChain:
 
         with self.lock:
 
+            self._require_checkpoint(candidate)
             return self.fork_choice.evaluate(
                 candidate
             )
@@ -438,6 +489,7 @@ class MindGridChain:
                     network_time
                 )
 
+            self._require_checkpoint(candidate)
             decision = self.fork_choice.evaluate(
                 candidate
             )
@@ -514,7 +566,8 @@ class MindGridChain:
             payload = canonical({
                 "network": NETWORK,
                 "chain": self.chain,
-                "reward_state": self.reward_state.snapshot()
+                "reward_state": self.reward_state.snapshot(),
+                "checkpoint": self._checkpoint
             })
 
             temp_name = None
@@ -553,11 +606,10 @@ class MindGridChain:
             if not isinstance(payload, dict):
                 raise ValueError("Invalid storage")
 
-            if set(payload) != {
-                "network",
-                "chain",
-                "reward_state"
-            }:
+            if set(payload) not in (
+                {"network", "chain", "reward_state"},
+                {"network", "chain", "reward_state", "checkpoint"}
+            ):
                 raise ValueError("Invalid storage format")
 
             if payload["network"] != NETWORK:
@@ -576,6 +628,11 @@ class MindGridChain:
             if stored_rewards.snapshot() != rewards.snapshot():
                 raise ValueError("Reward state integrity failure")
 
+            checkpoint = self._validate_checkpoint(blocks, payload.get("checkpoint"))
+            self._require_checkpoint(blocks)
+            if self._checkpoint is not None and (checkpoint is None or checkpoint["height"] < self._checkpoint["height"]):
+                raise ValueError("Checkpoint rollback in storage")
+            self._checkpoint = checkpoint
             self.chain = blocks
             self.balances = balances
             self.nonces = nonces
