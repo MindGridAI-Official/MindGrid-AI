@@ -314,7 +314,16 @@ class MindGridChain:
             height = self._checkpoint["height"]
             if len(blocks) <= height or blocks[height]["hash"] != self._checkpoint["block_hash"]:
                 raise ValueError("Candidate conflicts with local checkpoint")
+    def verify_network_checkpoint(self, certificate):
 
+        with self.lock:
+
+            if FINALITY_ENABLED is not True:
+                raise ValueError("Network finality disabled")
+
+            raise ValueError(
+                "Network checkpoint validation not activated"
+            )
     def get_checkpoint(self):
         with self.lock:
             return copy.deepcopy(self._checkpoint)
