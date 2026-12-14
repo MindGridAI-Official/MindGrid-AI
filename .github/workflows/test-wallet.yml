@@ -1022,3 +1022,72 @@ jobs:
               print('LEGACY STORAGE AND DISABLED FINALITY VERIFIED')
               print('INVALID FINALITY HISTORY REJECTED')
           PY
+
+      - name: Verify network finality signatures and certificates
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import copy
+          import tempfile
+          from pathlib import Path
+          from wallet import create_wallet
+          from staking import MINIMUM_STAKE, verify_vote, verify_network_vote
+          from validator import sign_vote
+          from vote_storage import MindGridVoteStorage
+          from finality import validator_set_commitment, validate_network_certificate, prepare_network_certificate
+
+          def reject(fn):
+              try:
+                  fn()
+              except ValueError:
+                  return
+              raise AssertionError('Invalid operation accepted')
+
+          wallets = [create_wallet() for _ in range(4)]
+          stakes = {w['address']: MINIMUM_STAKE for w in wallets[:3]}
+          h, previous, config = 'a'*64, 'b'*64, 'c'*64
+          commitment = validator_set_commitment(stakes)
+          context = (h, 10, 0, previous, config, commitment)
+          with tempfile.TemporaryDirectory() as directory:
+              path = Path(directory) / 'votes.db'
+              storage = MindGridVoteStorage(path)
+              local = sign_vote(wallets[0], h, 10, 0)
+              votes = [storage.sign_and_store_network(w, *context) for w in wallets[:3]]
+              assert verify_vote(local, h, 10, 0)
+              assert not verify_network_vote(local, *context)
+              assert not verify_vote(votes[0], h, 10, 0)
+              assert all(verify_network_vote(v, *context) for v in votes)
+              for i, replacement in ((0,'d'*64),(1,11),(2,1),(3,'d'*64),(4,'d'*64),(5,'d'*64)):
+                  changed = list(context)
+                  changed[i] = replacement
+                  assert not verify_network_vote(votes[0], *changed)
+              print('NETWORK SIGNATURE DOMAIN AND CONTEXT VERIFIED')
+              del storage
+              storage = MindGridVoteStorage(path)
+              assert storage.sign_and_store_network(wallets[0], *context) == votes[0]
+              for i in (0,3,4,5):
+                  changed = list(context)
+                  changed[i] = 'd'*64
+                  reject(lambda: storage.sign_and_store_network(wallets[0], *changed))
+              print('CONFLICTING NETWORK VOTES REJECTED AFTER DATABASE REOPEN')
+              cert = dict(height=10, round=0, block_hash=h, previous_hash=previous,
+                          config_hash=config, validator_set_hash=commitment, votes=votes)
+              def validate(candidate, weights=stakes):
+                  return validate_network_certificate(candidate, weights, h, 10, previous, config)
+              assert validate(cert)
+              prepared = prepare_network_certificate(cert, stakes, h, 10, previous, config)
+              assert [v['validator'] for v in prepared['votes']] == sorted(stakes)
+              outsider = storage.sign_and_store_network(wallets[3], *context)
+              for bad in (votes[:2], [votes[0],votes[0],votes[2]], [local,*votes[1:]], [outsider,*votes[1:]]):
+                  reject(lambda: validate(dict(cert, votes=bad)))
+              for field in ('block_hash','previous_hash','config_hash','validator_set_hash'):
+                  reject(lambda: validate(dict(cert, **{field:'d'*64})))
+              changed_stakes = dict(stakes)
+              changed_stakes[wallets[0]['address']] *= 2
+              reject(lambda: validate(cert, changed_stakes))
+              invalid = copy.deepcopy(cert)
+              sig = invalid['votes'][0]['signature']
+              invalid['votes'][0]['signature'] = ('0' if sig[0] != '0' else '1') + sig[1:]
+              reject(lambda: validate(invalid))
+              print('NETWORK CERTIFICATE AND STRICT QUORUM VERIFIED')
+          PY
