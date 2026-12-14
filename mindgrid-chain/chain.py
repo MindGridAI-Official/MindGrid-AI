@@ -21,6 +21,8 @@ from consensus import (
 )
 
 from finality import prepare_certificate
+from finality_rules import validate_network_checkpoint
+from finality_config import FINALITY_ENABLED
 from block import validate_block
 from difficulty import expected_target, INITIAL_TARGET
 
