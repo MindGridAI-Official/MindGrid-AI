@@ -573,3 +573,84 @@ jobs:
 
           asyncio.run(main())
           PY
+
+      - name: Verify automatic missed block synchronization
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import asyncio
+          import tempfile
+          from pathlib import Path
+          from node import MindGridNode
+          from p2p import MindGridP2P
+          from peer_manager import MindGridPeerManager
+          from wallet import create_wallet
+
+          async def wait_for(check):
+              async with asyncio.timeout(90):
+                  while not await check():
+                      await asyncio.sleep(0.1)
+
+          async def mine(node):
+              for _ in range(3):
+                  block = await asyncio.to_thread(node.mine_block)
+                  if block is not None:
+                      return block
+              raise RuntimeError('Mining failed')
+
+          async def main():
+              address = create_wallet()['address']
+              with tempfile.TemporaryDirectory() as directory:
+                  root = Path(directory)
+                  a = MindGridNode(root / 'a.json', mining_address=address)
+                  b = MindGridNode(root / 'b.json')
+                  pa, pb = MindGridP2P(a), MindGridP2P(b)
+                  manager = MindGridPeerManager(pb)
+                  try:
+                      await mine(a)
+                      server = await pa.start(host='127.0.0.1', port=0)
+                      port = server.sockets[0].getsockname()[1]
+                      await manager.start()
+                      assert await manager.add_peer('127.0.0.1', port)
+                      async def initial():
+                          return b.chain.get_height() == 1 and await pb.peer_count() >= 1
+                      await wait_for(initial)
+                      assert b.get_status()['latest_hash'] == a.get_status()['latest_hash']
+                      print('INITIAL AUTOMATIC SYNC VERIFIED')
+                      await pa.stop()
+                      async def disconnected():
+                          return await pb.peer_count() == 0
+                      await wait_for(disconnected)
+                      for _ in range(3):
+                          await mine(a)
+                      assert a.chain.get_height() == 4
+                      assert b.chain.get_height() == 1
+                      print('THREE BLOCKS MISSED WHILE OFFLINE')
+                      await pa.start(host='127.0.0.1', port=port)
+                      async def caught_up():
+                          return b.chain.get_height() == 4 and await pb.peer_count() >= 1
+                      await wait_for(caught_up)
+                      assert a.get_status()['latest_hash'] == b.get_status()['latest_hash']
+                      assert a.get_emission_status() == b.get_emission_status()
+                      assert a.get_balance(address) == b.get_balance(address)
+                      assert b.validate()
+                      print('MISSED BLOCKS AUTOMATICALLY RECOVERED')
+                      await mine(a)
+                      async def periodic():
+                          return b.chain.get_height() == 5
+                      await wait_for(periodic)
+                      assert a.get_status()['latest_hash'] == b.get_status()['latest_hash']
+                      assert a.get_emission_status() == b.get_emission_status()
+                      assert a.get_balance(address) == b.get_balance(address)
+                      assert b.validate()
+                      restored = MindGridNode(root / 'b.json')
+                      assert restored.validate()
+                      assert restored.get_status()['latest_hash'] == a.get_status()['latest_hash']
+                      assert restored.get_emission_status() == a.get_emission_status()
+                      print('PERIODIC SYNC AND STORAGE VERIFIED')
+                  finally:
+                      await manager.stop()
+                      await asyncio.gather(pa.stop(), pb.stop())
+
+          asyncio.run(main())
+          PY
