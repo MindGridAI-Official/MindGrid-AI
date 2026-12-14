@@ -4,11 +4,17 @@ import threading
 
 from wallet import valid_address
 from block import create_block
-from consensus import calculate_block_hash
+
+from consensus import (
+    calculate_block_hash,
+    MAX_BLOCK_TRANSACTIONS
+)
+
 from difficulty import expected_target
 from rewards import available_rewards
 from reward_proofs import pow_proof_id
 from block_time import validate_live_block_time
+from mempool import MindGridMempool
 
 
 MAX_NONCE = (1 << 64) - 1
@@ -16,7 +22,7 @@ MAX_NONCE = (1 << 64) - 1
 
 class MindGridMiner:
 
-    def __init__(self, chain, address):
+    def __init__(self, chain, address, mempool=None):
 
         if not valid_address(address):
             raise ValueError("Invalid mining address")
@@ -25,9 +31,23 @@ class MindGridMiner:
         self.address = address
         self.stop_event = threading.Event()
 
+        if mempool is None:
+            mempool = MindGridMempool(chain)
+
+        if mempool.chain is not chain:
+            raise ValueError("Invalid mempool chain")
+
+        self.mempool = mempool
+
     def stop(self):
 
         self.stop_event.set()
+
+    def submit_transaction(self, transaction):
+
+        return self.mempool.add_transaction(
+            transaction
+        )
 
     def create_candidate(self):
 
@@ -88,17 +108,32 @@ class MindGridMiner:
                 + amount
             )
 
-            return create_block(
-                height=height,
-                previous_hash=previous_hash,
-                timestamp=timestamp,
-                producer=self.address,
-                target=target,
-                transactions=[],
-                total_supply=total_supply,
-                nonce=0,
-                reward_claims=claims
+            transactions = self.mempool.get_transactions(
+                limit=min(MAX_BLOCK_TRANSACTIONS, 100)
             )
+
+            while True:
+
+                try:
+
+                    return create_block(
+                        height=height,
+                        previous_hash=previous_hash,
+                        timestamp=timestamp,
+                        producer=self.address,
+                        target=target,
+                        transactions=transactions,
+                        total_supply=total_supply,
+                        nonce=0,
+                        reward_claims=claims
+                    )
+
+                except ValueError:
+
+                    if not transactions:
+                        raise
+
+                    transactions.pop()
 
     def mine_block(self):
 
@@ -127,7 +162,6 @@ class MindGridMiner:
                         return None
 
                 if time.monotonic() - started >= 30:
-
                     return None
 
             header["nonce"] = nonce
@@ -153,6 +187,26 @@ class MindGridMiner:
                         int(time.time())
                     )
 
+                    self.mempool.remove_confirmed(
+                        block["transactions"]
+                    )
+
                 return block
 
         return None
+
+    def pending_transactions(self):
+
+        return self.mempool.size()
+
+    def get_pending_balance(self, address):
+
+        return self.mempool.get_pending_balance(
+            address
+        )
+
+    def get_pending_nonce(self, address):
+
+        return self.mempool.get_pending_nonce(
+            address
+        )
