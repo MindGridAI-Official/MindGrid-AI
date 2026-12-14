@@ -654,3 +654,76 @@ jobs:
 
           asyncio.run(main())
           PY
+
+      - name: Verify staking and unbonding
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import tempfile
+          from pathlib import Path
+          from wallet import create_wallet, sign_transaction
+          from node import MindGridNode
+          from staking import MINIMUM_STAKE, UNBONDING_BLOCKS
+          from stake_transaction import sign_stake_transaction
+          from stake_state import MindGridStakeState
+
+          def reject(fn):
+              try:
+                  fn()
+              except ValueError:
+                  return
+              raise AssertionError("Invalid operation accepted")
+
+          wallet = create_wallet()
+          address = wallet['address']
+          recipient = create_wallet()['address']
+          with tempfile.TemporaryDirectory() as directory:
+              path = Path(directory) / 'chain.json'
+              node = MindGridNode(path, mining_address=address)
+              def mine():
+                  for _ in range(3):
+                      block = node.mine_block()
+                      if block is not None:
+                          return block
+                  raise RuntimeError('Mining failed')
+              while node.chain.get_balance(address) < MINIMUM_STAKE:
+                  mine()
+                  assert node.chain.get_height() <= 100
+              balance = node.chain.get_balance(address)
+              tx = sign_stake_transaction(wallet, 'stake', MINIMUM_STAKE, 0)
+              node.submit_stake_transaction(tx)
+              reject(lambda: node.submit_stake_transaction(tx))
+              reject(lambda: node.submit_transaction(sign_transaction(wallet, recipient, balance, 1)))
+              block = mine()
+              assert tx in block['transactions']
+              assert node.get_stake(address)['active_stake'] == MINIMUM_STAKE
+              assert sum(node.chain.balances.values()) + MINIMUM_STAKE == node.chain.get_total_supply()
+              reject(lambda: node.submit_stake_transaction(tx))
+              print('STAKE LOCK AND DOUBLE SPEND PROTECTION VERIFIED')
+              unbond = sign_stake_transaction(wallet, 'unbond', MINIMUM_STAKE, 1)
+              node.submit_stake_transaction(unbond)
+              mine()
+              height = node.chain.get_height()
+              state = node.get_stake(address)
+              assert state['active_stake'] == 0
+              assert state['unbonding'] == MINIMUM_STAKE
+              assert state['unbonding_entries'][0]['release_height'] == height + UNBONDING_BLOCKS
+              release = sign_stake_transaction(wallet, 'release', 0, 2)
+              reject(lambda: node.submit_stake_transaction(release))
+              restored = MindGridNode(path)
+              assert restored.validate()
+              assert restored.get_stake(address) == state
+              print('UNBONDING AND STORAGE VERIFIED')
+              # Verify the actual release boundary on a cloned state without mining 10080 blocks.
+              stakes = restored.chain.stake_state.clone()
+              balances = dict(restored.chain.balances)
+              nonces = dict(restored.chain.nonces)
+              before = balances.get(address, 0)
+              reject(lambda: restored.chain.apply_operation(release, balances, nonces, stakes, height + UNBONDING_BLOCKS - 1))
+              restored.chain.apply_operation(release, balances, nonces, stakes, height + UNBONDING_BLOCKS)
+              assert balances[address] == before + MINIMUM_STAKE
+              assert stakes.get_total_locked() == 0
+              assert nonces[address] == 3
+              assert sum(balances.values()) == restored.chain.get_total_supply()
+              print('RELEASE HEIGHT BOUNDARY VERIFIED')
+          PY
