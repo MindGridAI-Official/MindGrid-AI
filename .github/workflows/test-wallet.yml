@@ -1730,3 +1730,84 @@ jobs:
               assert finality_config.FINALITY_ENABLED is False
               print('INITIAL VALIDATOR STAKE REQUIREMENTS VERIFIED')
           PY
+
+      - name: Verify finalized validator set rotation
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import tempfile
+          from pathlib import Path
+          from unittest.mock import patch
+          import chain as chain_module
+          import finality_config
+          import validator_set
+          from wallet import create_wallet, sign_transaction
+          from node import MindGridNode
+          from staking import MINIMUM_STAKE
+          from stake_transaction import sign_stake_transaction
+          from validator_service import MindGridValidatorService
+          from finality import validator_set_commitment
+
+          def reject(fn):
+              try:
+                  fn()
+              except ValueError:
+                  return
+              raise AssertionError('Unauthorized vote accepted')
+
+          with tempfile.TemporaryDirectory() as directory:
+              root = Path(directory)
+              old, new = create_wallet(), create_wallet()
+              a, b = old['address'], new['address']
+              node = MindGridNode(root / 'chain.json', mining_address=a)
+              def mine():
+                  for _ in range(3):
+                      block = node.mine_block()
+                      if block is not None:
+                          return block
+                  raise RuntimeError('Mining failed')
+              while node.chain.get_balance(a) < 2 * MINIMUM_STAKE:
+                  mine()
+                  assert node.chain.get_height() <= 100
+              node.submit_transaction(sign_transaction(old, b, MINIMUM_STAKE, node.chain.get_nonce(a)))
+              mine()
+              node.submit_stake_transaction(sign_stake_transaction(old, 'stake', MINIMUM_STAKE, node.chain.get_nonce(a)))
+              mine()
+              height = node.chain.get_height() + 1
+              weights = {a: MINIMUM_STAKE}
+              node.submit_stake_transaction(sign_stake_transaction(new, 'stake', MINIMUM_STAKE, node.chain.get_nonce(b)))
+              node.submit_stake_transaction(sign_stake_transaction(old, 'unbond', MINIMUM_STAKE, node.chain.get_nonce(a)))
+              changed = mine()
+              following = mine()
+              with patch.object(chain_module, 'FINALITY_ENABLED', True), patch.object(finality_config, 'FINALITY_ACTIVATION_HEIGHT', height), patch.object(validator_set, 'FINALITY_ENABLED', True), patch.object(validator_set, 'FINALITY_ACTIVATION_HEIGHT', height), patch.object(validator_set, 'INITIAL_VALIDATORS', weights):
+                  first = MindGridValidatorService(node, old, root / 'old.db')
+                  second = MindGridValidatorService(node, new, root / 'new.db')
+                  context = node.get_network_vote_context()
+                  assert context['block_hash'] == changed['hash']
+                  assert context['active_stakes'] == weights
+                  assert first.get_status()['eligible']
+                  assert not second.get_status()['eligible']
+                  reject(second.prepare_vote)
+                  signed = first.prepare_vote()
+                  assert node.submit_network_vote(context, signed['vote'])['finalized']
+                  next_context = node.get_network_vote_context()
+                  assert next_context['height'] == height + 1
+                  assert next_context['block_hash'] == following['hash']
+                  assert next_context['active_stakes'] == {b: MINIMUM_STAKE}
+                  assert next_context['validator_set_hash'] == validator_set_commitment({b: MINIMUM_STAKE})
+                  assert not first.get_status()['eligible']
+                  assert second.get_status()['eligible']
+                  reject(first.prepare_vote)
+                  reject(lambda: node.submit_network_vote(context, signed['vote']))
+                  signed_new = second.prepare_vote()
+                  assert node.submit_network_vote(next_context, signed_new['vote'])['finalized']
+                  history = node.get_network_finality_history()
+                  assert len(history) == 2
+                  assert history[0]['votes'][0]['validator'] == a
+                  assert history[1]['votes'][0]['validator'] == b
+                  restored = MindGridNode(root / 'chain.json')
+                  assert restored.validate()
+                  assert restored.get_network_finality_history() == history
+                  print('FINALIZED VALIDATOR ROTATION AND RESTART VERIFIED')
+          assert finality_config.FINALITY_ENABLED is False
+          PY
