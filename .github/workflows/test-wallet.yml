@@ -1671,3 +1671,62 @@ jobs:
                   print('VALIDATOR SIGNING, REOPEN AND CONFLICT PROTECTION VERIFIED')
           assert finality_config.FINALITY_ENABLED is False
           PY
+
+      - name: Verify initial validator stake requirements
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import tempfile
+          from pathlib import Path
+          from unittest.mock import patch
+          import chain as chain_module
+          import finality_config
+          import validator_set
+          from wallet import create_wallet
+          from node import MindGridNode
+          from staking import MINIMUM_STAKE
+          from stake_transaction import sign_stake_transaction
+
+          def reject(fn):
+              try:
+                  fn()
+              except ValueError:
+                  return
+              raise AssertionError('Invalid initial stake accepted')
+
+          with tempfile.TemporaryDirectory() as directory:
+              wallet = create_wallet()
+              address = wallet['address']
+              outsider = create_wallet()['address']
+              node = MindGridNode(Path(directory) / 'chain.json', mining_address=address)
+              def mine():
+                  for _ in range(3):
+                      block = node.mine_block()
+                      if block is not None:
+                          return block
+                  raise RuntimeError('Mining failed')
+              while node.chain.get_balance(address) < MINIMUM_STAKE:
+                  mine()
+                  assert node.chain.get_height() <= 100
+              node.submit_stake_transaction(sign_stake_transaction(wallet, 'stake', MINIMUM_STAKE, 0))
+              stake_block = mine()
+              block = mine()
+              height = block['header']['height']
+              weights = {address: MINIMUM_STAKE}
+              with patch.object(chain_module, 'FINALITY_ENABLED', True), patch.object(finality_config, 'FINALITY_ACTIVATION_HEIGHT', height), patch.object(validator_set, 'FINALITY_ENABLED', True), patch.object(validator_set, 'FINALITY_ACTIVATION_HEIGHT', height), patch.object(validator_set, 'INITIAL_VALIDATORS', weights):
+                  assert validator_set.validate_initial_stakes(weights) == weights
+                  reject(lambda: validator_set.validate_initial_stakes({}))
+                  reject(lambda: validator_set.validate_initial_stakes({address: MINIMUM_STAKE * 2}))
+                  reject(lambda: validator_set.validate_initial_stakes({outsider: MINIMUM_STAKE}))
+                  context = node.get_network_vote_context()
+                  assert context['height'] == height
+                  assert context['active_stakes'] == weights
+                  assert context['block_hash'] == block['hash']
+                  for bad in ({address: MINIMUM_STAKE * 2}, {outsider: MINIMUM_STAKE}, {address: MINIMUM_STAKE, outsider: MINIMUM_STAKE}):
+                      with patch.object(validator_set, 'INITIAL_VALIDATORS', bad):
+                          reject(node.get_network_vote_context)
+                  assert node.get_network_finality_history() == []
+                  assert node.validate()
+              assert finality_config.FINALITY_ENABLED is False
+              print('INITIAL VALIDATOR STAKE REQUIREMENTS VERIFIED')
+          PY
