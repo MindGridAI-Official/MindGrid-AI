@@ -835,3 +835,78 @@ jobs:
               print('VOTE STORAGE AND PROCESS RESTART VERIFIED')
               print('CONFLICTING VOTE REJECTED AFTER REOPENING DATABASE')
           PY
+
+      - name: Verify persistent PoS checkpoints and rollback protection
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import copy
+          import tempfile
+          from pathlib import Path
+          from wallet import create_wallet
+          from node import MindGridNode
+          from staking import MINIMUM_STAKE
+          from stake_transaction import sign_stake_transaction
+          from vote_storage import MindGridVoteStorage
+          from difficulty import block_work
+
+          def reject(fn):
+              try:
+                  fn()
+              except ValueError:
+                  return
+              raise AssertionError('Invalid operation accepted')
+
+          def mine(node):
+              for _ in range(3):
+                  block = node.mine_block()
+                  if block is not None:
+                      return block
+              raise RuntimeError('Mining failed')
+
+          wallet = create_wallet()
+          address = wallet['address']
+          with tempfile.TemporaryDirectory() as directory:
+              root = Path(directory)
+              a = MindGridNode(root / 'a.json', mining_address=address)
+              b = MindGridNode(root / 'b.json', mining_address=create_wallet()['address'])
+              while a.chain.get_balance(address) < MINIMUM_STAKE:
+                  mine(a)
+                  assert a.chain.get_height() <= 100
+              a.submit_stake_transaction(sign_stake_transaction(wallet, 'stake', MINIMUM_STAKE, 0))
+              stake_block = mine(a)
+              assert b.chain.replace_chain(a.chain.chain)['replaced']
+              storage = MindGridVoteStorage(root / 'votes.db')
+              h = stake_block['header']['height']
+              premature = dict(height=h, round=0, block_hash=stake_block['hash'],
+                               votes=[storage.sign_and_store(wallet, stake_block['hash'], h, 0)])
+              reject(lambda: a.chain.accept_checkpoint(premature))
+              block = mine(a)
+              h = block['header']['height']
+              cert = dict(height=h, round=0, block_hash=block['hash'],
+                          votes=[storage.sign_and_store(wallet, block['hash'], h, 0)])
+              invalid = copy.deepcopy(cert)
+              invalid['round'] = 1
+              reject(lambda: a.chain.accept_checkpoint(invalid))
+              assert a.chain.get_checkpoint() is None
+              assert a.chain.accept_checkpoint(cert)
+              assert not a.chain.accept_checkpoint(cert)
+              assert a.chain.get_checkpoint() == cert
+              print('HISTORICAL STAKE AND CHECKPOINT VALIDATION VERIFIED')
+              restored = MindGridNode(root / 'a.json', mining_address=address)
+              assert restored.validate()
+              assert restored.chain.get_checkpoint() == cert
+              mine(b)
+              mine(b)
+              assert b.chain.chain[h]['hash'] != block['hash']
+              assert sum(block_work(x['header']['target']) for x in b.chain.chain[1:]) > sum(block_work(x['header']['target']) for x in restored.chain.chain[1:])
+              reject(lambda: restored.chain.replace_chain(b.chain.chain))
+              assert restored.chain.get_checkpoint() == cert
+              assert restored.chain.get_height() == h
+              assert restored.validate()
+              print('HEAVIER CONFLICTING FORK REJECTED AFTER RESTART')
+              mine(restored)
+              assert restored.chain.get_checkpoint() == cert
+              assert restored.validate()
+              print('CHECKPOINT PERSISTENCE AND CHAIN EXTENSION VERIFIED')
+          PY
