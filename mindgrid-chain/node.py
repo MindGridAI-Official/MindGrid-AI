@@ -161,6 +161,14 @@ class MindGridNode:
             return copy.deepcopy(
                 self.chain.get_checkpoint()
             )
+            def submit_network_checkpoint(self, certificate):
+        with self.chain.lock:
+            return self.chain.accept_network_checkpoint(
+                copy.deepcopy(certificate)
+            )
+
+    def get_network_finality_history(self):
+        return self.chain.get_network_finality_history()    
     def get_balance(self, address):
 
         if not valid_address(address):
