@@ -258,6 +258,21 @@ class MindGridP2P:
                 block
             )
 
+        elif kind == "get_checkpoint":
+
+            if payload != {}:
+                raise ValueError("Invalid checkpoint request")
+
+            checkpoint = await asyncio.to_thread(
+                self.node.get_checkpoint
+            )
+
+            await self.send_message(
+                writer,
+                "checkpoint_response",
+                checkpoint
+            )
+
         elif kind in {"transaction", "block"}:
 
             await self.accept_and_relay(
@@ -270,6 +285,7 @@ class MindGridP2P:
             "pong",
             "status",
             "block_response",
+            "checkpoint_response",
             "transaction_accepted",
             "block_accepted"
         }:
