@@ -1304,3 +1304,115 @@ jobs:
 
           asyncio.run(main())
           PY
+
+      - name: Verify automatic missed network certificate synchronization
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import asyncio
+          import copy
+          import hashlib
+          import tempfile
+          from pathlib import Path
+          from unittest.mock import patch
+          import chain as chain_module
+          import finality_config
+          import validator_set
+          from wallet import create_wallet, canonical, NETWORK
+          from node import MindGridNode
+          from p2p import MindGridP2P
+          from peer_manager import MindGridPeerManager
+          from staking import MINIMUM_STAKE
+          from stake_transaction import sign_stake_transaction
+          from vote_storage import MindGridVoteStorage
+          from finality import validator_set_commitment
+
+          async def main():
+              assert finality_config.FINALITY_ENABLED is False
+              with tempfile.TemporaryDirectory() as directory:
+                  root = Path(directory)
+                  wallet = create_wallet()
+                  address = wallet['address']
+                  a = MindGridNode(root / 'a.json', mining_address=address)
+                  b = MindGridNode(root / 'b.json')
+                  c = MindGridNode(root / 'c.json')
+                  nodes = (a, b, c)
+                  def mine():
+                      for _ in range(3):
+                          block = a.mine_block()
+                          if block is not None:
+                              return block
+                      raise RuntimeError('Mining failed')
+                  while a.chain.get_balance(address) < MINIMUM_STAKE:
+                      mine()
+                      assert a.chain.get_height() <= 100
+                  a.submit_stake_transaction(sign_stake_transaction(wallet, 'stake', MINIMUM_STAKE, 0))
+                  mine()
+                  block = mine()
+                  height = block['header']['height']
+                  for n in (b,):
+                      assert n.chain.replace_chain(a.chain.chain)['replaced']
+                  weights = {address: MINIMUM_STAKE}
+                  previous = block['header']['previous_hash']
+                  config = hashlib.sha3_256(b'MindGrid:FinalityConfig:v1:' + canonical({
+                      'network': NETWORK, 'genesis': a.chain.genesis()['hash'],
+                      'activation_height': height, 'initial_validators': weights, 'round': 0
+                  })).hexdigest()
+                  commitment = validator_set_commitment(weights)
+                  storage = MindGridVoteStorage(root / 'votes.db')
+                  def certificate(block):
+                      h = block['header']['height']
+                      prev = block['header']['previous_hash']
+                      vote = storage.sign_and_store_network(wallet, block['hash'], h, 0, prev, config, commitment)
+                      return dict(height=h, round=0, block_hash=block['hash'], previous_hash=prev,
+                                  config_hash=config, validator_set_hash=commitment, votes=[vote])
+                  cert = certificate(block)
+                  pa, pb = map(MindGridP2P, (a, b))
+                  manager = MindGridPeerManager(pb)
+                  async def wait_for(check):
+                      async with asyncio.timeout(90):
+                          while not await check():
+                              await asyncio.sleep(0.1)
+                  with patch.object(chain_module, 'FINALITY_ENABLED', True), patch.object(finality_config, 'FINALITY_ACTIVATION_HEIGHT', height), patch.object(validator_set, 'FINALITY_ENABLED', True), patch.object(validator_set, 'FINALITY_ACTIVATION_HEIGHT', height), patch.object(validator_set, 'INITIAL_VALIDATORS', weights):
+                      try:
+                          assert a.submit_network_checkpoint(cert)
+                          assert b.get_network_finality_history() == []
+                          server = await pa.start(host='127.0.0.1', port=0)
+                          port = server.sockets[0].getsockname()[1]
+                          await manager.start()
+                          assert await manager.add_peer('127.0.0.1', port)
+                          async def initial():
+                              return b.get_network_finality_history() == [cert] and await pb.peer_count() >= 1
+                          await wait_for(initial)
+                          print('CERTIFICATE RECOVERED AT EQUAL CHAIN WORK')
+                          await pa.stop()
+                          async def disconnected():
+                              return await pb.peer_count() == 0
+                          await wait_for(disconnected)
+                          missed = []
+                          for _ in range(2):
+                              next_block = await asyncio.to_thread(mine)
+                              next_cert = certificate(next_block)
+                              assert a.submit_network_checkpoint(next_cert)
+                              missed.append(next_cert)
+                          assert b.chain.get_height() == height
+                          assert b.get_network_finality_history() == [cert]
+                          await pa.start(host='127.0.0.1', port=port)
+                          async def recovered():
+                              return b.chain.get_height() == height + 2 and b.get_network_finality_history() == [cert] + missed
+                          await wait_for(recovered)
+                          assert b.get_status()['latest_hash'] == a.get_status()['latest_hash']
+                          assert b.get_emission_status() == a.get_emission_status()
+                          assert b.validate()
+                          restored = MindGridNode(root / 'b.json')
+                          assert restored.validate()
+                          assert restored.get_network_finality_history() == [cert] + missed
+                          assert restored.get_status()['latest_hash'] == a.get_status()['latest_hash']
+                          print('MISSED BLOCKS AND CERTIFICATES RECOVERED AND PERSISTED')
+                      finally:
+                          await manager.stop()
+                          await asyncio.gather(pa.stop(), pb.stop())
+              assert finality_config.FINALITY_ENABLED is False
+
+          asyncio.run(main())
+          PY
