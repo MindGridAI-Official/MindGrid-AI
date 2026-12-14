@@ -23,7 +23,7 @@ from block_time import (
 )
 from merkle import merkle_root
 from emission_schedule import block_reward
-from rewards import calculate_rewards, REWARD_TYPES
+from rewards import calculate_rewards
 from reward_state import RewardState
 
 
@@ -78,9 +78,7 @@ class MindGridChain:
     def apply_transaction(tx, balances, nonces):
 
         if not verify_transaction(tx):
-            raise ValueError(
-                "Invalid transaction signature"
-            )
+            raise ValueError("Invalid transaction signature")
 
         sender = tx["sender"]
         recipient = tx["recipient"]
@@ -127,6 +125,7 @@ class MindGridChain:
         balances = {}
         nonces = {}
         supply = 0
+        reward_state = RewardState()
 
         headers = [blocks[0]["header"]]
 
@@ -160,23 +159,22 @@ class MindGridChain:
                 )
 
             if block["total_supply"] != supply:
-                raise ValueError(
-                    "Unauthorized issuance"
-                )
+                raise ValueError("Unauthorized issuance")
 
             if not 0 <= supply <= MAX_AMOUNT:
-                raise ValueError(
-                    "Supply limit exceeded"
-                )
+                raise ValueError("Supply limit exceeded")
 
             if sum(balances.values()) != supply:
-                raise ValueError(
-                    "Balance integrity failure"
-                )
+                raise ValueError("Balance integrity failure")
+
+            if reward_state.total_issued() != supply:
+                raise ValueError("Reward accounting mismatch")
 
             headers.append(header)
 
-        return balances, nonces, supply
+        reward_state.validate()
+
+        return balances, nonces, supply, reward_state
 
     def scheduled_reward(self, height, issued_rewards):
 
@@ -185,20 +183,27 @@ class MindGridChain:
             issued_rewards
         )
 
+    def get_reward_state(self):
+
+        with self.lock:
+            return self.reward_state.snapshot()
+
     def validate_chain(self):
 
         with self.lock:
 
             try:
 
-                balances, nonces, supply = self.replay(
-                    self.chain
+                balances, nonces, supply, rewards = (
+                    self.replay(self.chain)
                 )
 
                 return (
                     balances == self.balances
                     and nonces == self.nonces
                     and supply == self.total_supply
+                    and rewards.snapshot()
+                    == self.reward_state.snapshot()
                 )
 
             except (
@@ -214,14 +219,14 @@ class MindGridChain:
 
         with self.lock:
 
+            block = copy.deepcopy(block)
+
             validate_live_block_time(
                 block["header"]["timestamp"],
                 network_time
             )
 
-            candidate = (
-                self.chain + [copy.deepcopy(block)]
-            )
+            candidate = self.chain + [block]
 
             self.replay(candidate)
 
@@ -233,30 +238,33 @@ class MindGridChain:
 
             block = copy.deepcopy(block)
 
-            self.validate_candidate(
-                block,
+            validate_live_block_time(
+                block["header"]["timestamp"],
                 network_time
             )
 
             candidate = self.chain + [block]
 
-            balances, nonces, supply = self.replay(
-                candidate
+            balances, nonces, supply, rewards = (
+                self.replay(candidate)
             )
 
             previous_state = (
                 self.chain,
                 self.balances,
                 self.nonces,
-                self.total_supply
+                self.total_supply,
+                self.reward_state
             )
 
             self.chain = candidate
             self.balances = balances
             self.nonces = nonces
             self.total_supply = supply
+            self.reward_state = rewards
 
             try:
+
                 self.save()
 
             except Exception:
@@ -265,7 +273,8 @@ class MindGridChain:
                     self.chain,
                     self.balances,
                     self.nonces,
-                    self.total_supply
+                    self.total_supply,
+                    self.reward_state
                 ) = previous_state
 
                 raise
@@ -312,7 +321,8 @@ class MindGridChain:
 
             payload = canonical({
                 "network": NETWORK,
-                "chain": self.chain
+                "chain": self.chain,
+                "reward_state": self.reward_state.snapshot()
             })
 
             temp_name = None
@@ -326,19 +336,15 @@ class MindGridChain:
                 ) as handle:
 
                     temp_name = handle.name
-
                     handle.write(payload)
                     handle.flush()
-
                     os.fsync(handle.fileno())
 
                 os.replace(temp_name, self.path)
 
             finally:
 
-                if temp_name and os.path.exists(
-                    temp_name
-                ):
+                if temp_name and os.path.exists(temp_name):
                     os.unlink(temp_name)
 
     def load(self):
@@ -355,24 +361,34 @@ class MindGridChain:
             if not isinstance(payload, dict):
                 raise ValueError("Invalid storage")
 
-            if set(payload) != {"network", "chain"}:
-                raise ValueError(
-                    "Invalid storage format"
-                )
+            fields = set(payload)
+
+            if fields not in (
+                {"network", "chain"},
+                {"network", "chain", "reward_state"}
+            ):
+                raise ValueError("Invalid storage format")
 
             if payload["network"] != NETWORK:
                 raise ValueError("Wrong network")
 
             blocks = copy.deepcopy(payload["chain"])
 
-            balances, nonces, supply = self.replay(
-                blocks
+            balances, nonces, supply, rewards = (
+                self.replay(blocks)
             )
 
-            reward_state = RewardState()
+            if "reward_state" in payload:
+
+                stored_rewards = RewardState.restore(
+                    payload["reward_state"]
+                )
+
+                if stored_rewards.snapshot() != rewards.snapshot():
+                    raise ValueError("Reward state integrity failure")
 
             self.chain = blocks
             self.balances = balances
             self.nonces = nonces
             self.total_supply = supply
-            self.reward_state = reward_state
+            self.reward_state = rewards
