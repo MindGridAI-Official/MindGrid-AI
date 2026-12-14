@@ -381,6 +381,27 @@ class MindGridChain:
                 self.chain, history + [copy.deepcopy(certificate)]
             )[-1]
 
+    def accept_network_checkpoint(self, certificate):
+        with self.lock:
+            if FINALITY_ENABLED is not True:
+                raise ValueError("Network finality disabled")
+            candidate = copy.deepcopy(certificate)
+            if not self.validate_chain():
+                raise ValueError("Invalid local chain")
+            previous = self._network_finality
+            if candidate in previous:
+                return False
+            prepared = self._validate_network_history(
+                self.chain, previous + [candidate]
+            )
+            self._network_finality = prepared
+            try:
+                self.save()
+            except Exception:
+                self._network_finality = previous
+                raise
+            return True
+
     def get_network_finality_history(self):
         with self.lock:
             return copy.deepcopy(self._network_finality)
