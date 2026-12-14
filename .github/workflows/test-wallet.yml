@@ -1091,3 +1091,96 @@ jobs:
               reject(lambda: validate(invalid))
               print('NETWORK CERTIFICATE AND STRICT QUORUM VERIFIED')
           PY
+
+      - name: Verify network finality persistence and conflicting forks
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import copy
+          import hashlib
+          import json
+          import tempfile
+          from pathlib import Path
+          from unittest.mock import patch
+          import chain as chain_module
+          import finality_config
+          import validator_set
+          from wallet import create_wallet, canonical, NETWORK
+          from node import MindGridNode
+          from staking import MINIMUM_STAKE
+          from stake_transaction import sign_stake_transaction
+          from vote_storage import MindGridVoteStorage
+          from finality import validator_set_commitment
+
+          def reject(fn):
+              try:
+                  fn()
+              except ValueError:
+                  return
+              raise AssertionError('Invalid operation accepted')
+
+          def mine(node):
+              for _ in range(3):
+                  block = node.mine_block()
+                  if block is not None:
+                      return block
+              raise RuntimeError('Mining failed')
+
+          assert finality_config.FINALITY_ENABLED is False
+          with tempfile.TemporaryDirectory() as directory:
+              root = Path(directory)
+              wallet = create_wallet()
+              address = wallet['address']
+              path = root / 'a.json'
+              a = MindGridNode(path, mining_address=address)
+              b = MindGridNode(root / 'b.json', mining_address=create_wallet()['address'])
+              while a.chain.get_balance(address) < MINIMUM_STAKE:
+                  mine(a)
+                  assert a.chain.get_height() <= 100
+              a.submit_stake_transaction(sign_stake_transaction(wallet, 'stake', MINIMUM_STAKE, 0))
+              mine(a)
+              assert b.chain.replace_chain(a.chain.chain)['replaced']
+              block = mine(a)
+              height = block['header']['height']
+              weights = {address: MINIMUM_STAKE}
+              previous = block['header']['previous_hash']
+              config = hashlib.sha3_256(b'MindGrid:FinalityConfig:v1:' + canonical({
+                  'network': NETWORK, 'genesis': a.chain.genesis()['hash'],
+                  'activation_height': height, 'initial_validators': weights, 'round': 0
+              })).hexdigest()
+              commitment = validator_set_commitment(weights)
+              storage = MindGridVoteStorage(root / 'votes.db')
+              vote = storage.sign_and_store_network(wallet, block['hash'], height, 0, previous, config, commitment)
+              cert = dict(height=height, round=0, block_hash=block['hash'], previous_hash=previous,
+                          config_hash=config, validator_set_hash=commitment, votes=[vote])
+              with patch.object(chain_module, 'FINALITY_ENABLED', True), patch.object(finality_config, 'FINALITY_ACTIVATION_HEIGHT', height), patch.object(validator_set, 'FINALITY_ENABLED', True), patch.object(validator_set, 'FINALITY_ACTIVATION_HEIGHT', height), patch.object(validator_set, 'INITIAL_VALIDATORS', weights):
+                  assert a.chain.verify_network_checkpoint(cert) == cert
+                  assert a.chain.get_network_finality_history() == []
+                  original = json.loads(path.read_text())
+                  # Inject a verified certificate into the isolated storage fixture;
+                  # public certificate acceptance is not implemented yet.
+                  payload = dict(original, network_finality=[cert])
+                  path.write_text(json.dumps(payload))
+                  restored = MindGridNode(path, mining_address=address)
+                  assert restored.validate()
+                  assert restored.chain.get_network_finality_history() == [cert]
+                  restored.chain.save()
+                  assert MindGridNode(path).chain.get_network_finality_history() == [cert]
+                  print('NETWORK CERTIFICATE STORAGE AND RESTART VERIFIED')
+                  bad = copy.deepcopy(payload)
+                  bad['network_finality'][0]['config_hash'] = 'f' * 64
+                  path.write_text(json.dumps(bad))
+                  reject(lambda: MindGridNode(path))
+                  path.write_text(json.dumps(original))
+                  reject(restored.chain.load)
+                  assert restored.chain.get_network_finality_history() == [cert]
+                  restored.chain.save()
+                  mine(b)
+                  mine(b)
+                  assert b.chain.chain[height]['hash'] != block['hash']
+                  reject(lambda: restored.chain.replace_chain(b.chain.chain))
+                  assert restored.validate()
+                  assert restored.chain.get_network_finality_history() == [cert]
+                  print('CONFLICTING FORK AND IN-PROCESS STORAGE ROLLBACK REJECTED')
+          assert finality_config.FINALITY_ENABLED is False
+          PY
