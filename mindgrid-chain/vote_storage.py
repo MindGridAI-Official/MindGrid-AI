@@ -58,7 +58,7 @@ class MindGridVoteStorage:
         if type(round_number) is not int:
             raise ValueError("Invalid round")
 
-        if not 0 <= round_number <= 2**63 - 1:
+        if round_number != 0:
             raise ValueError("Invalid round")
 
     def sign_and_store(
