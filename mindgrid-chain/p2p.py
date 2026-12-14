@@ -273,6 +273,27 @@ class MindGridP2P:
                 checkpoint
             )
 
+        elif kind == "get_network_checkpoint":
+
+            if (not isinstance(payload, dict)
+                    or set(payload) != {"height"}
+                    or type(payload["height"]) is not int
+                    or not 1 <= payload["height"] <= 2**63 - 1):
+                raise ValueError("Invalid network checkpoint request")
+
+            height = payload["height"]
+            history = await asyncio.to_thread(
+                self.node.get_network_finality_history
+            )
+            certificate = next(
+                (cert for cert in history if cert["height"] == height),
+                None
+            )
+            await self.send_message(
+                writer, "network_checkpoint_response",
+                {"height": height, "certificate": certificate}
+            )
+
         elif kind in {"transaction", "block"}:
 
             await self.accept_and_relay(
@@ -286,6 +307,7 @@ class MindGridP2P:
             "status",
             "block_response",
             "checkpoint_response",
+            "network_checkpoint_response",
             "transaction_accepted",
             "block_accepted"
         }:
