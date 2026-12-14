@@ -423,3 +423,88 @@ jobs:
 
           asyncio.run(main())
           PY
+
+      - name: Verify three-node P2P gossip
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import asyncio
+          import inspect
+          import tempfile
+          from pathlib import Path
+          from wallet import create_wallet, sign_transaction, verify_transaction, DECIMALS
+          from node import MindGridNode
+          from p2p import MindGridP2P
+
+          async def wait_for(check, label):
+              async with asyncio.timeout(15):
+                  while not await check():
+                      await asyncio.sleep(0.05)
+              print(label)
+
+          async def main():
+              sender, recipient = create_wallet(), create_wallet()
+              address, destination = sender['address'], recipient['address']
+              amount = 10 * 10**DECIMALS
+              with tempfile.TemporaryDirectory() as directory:
+                  root = Path(directory)
+                  a = MindGridNode(root / 'a.json', mining_address=address)
+                  b = MindGridNode(root / 'b.json')
+                  c = MindGridNode(root / 'c.json')
+                  pa, pb, pc = map(MindGridP2P, (a, b, c))
+                  tasks = []
+                  try:
+                      server = await pb.start(host='127.0.0.1', port=0)
+                      port = server.sockets[0].getsockname()[1]
+                      tasks.append(asyncio.create_task(pa.connect('127.0.0.1', port)))
+                      tasks.append(asyncio.create_task(pc.connect('127.0.0.1', port)))
+                      async def connected():
+                          return await pa.peer_count() == 1 and await pb.peer_count() == 2 and await pc.peer_count() == 1
+                      await wait_for(connected, 'THREE NODES CONNECTED: A-B-C')
+                      async def mine():
+                          for _ in range(3):
+                              block = await pa.mine_and_broadcast()
+                              if block is not None:
+                                  return block
+                          raise RuntimeError('Mining failed')
+                      async def height_one():
+                          return all(n.chain.get_height() == 1 for n in (a,b,c))
+                      first = await mine()
+                      await wait_for(height_one, 'FIRST BLOCK RELAYED')
+                      assert all(n.get_status()['latest_hash'] == first['hash'] for n in (a,b,c))
+                      args = dict(wallet=sender, sender_wallet=sender, sender=address,
+                                  sender_address=address, recipient=destination,
+                                  recipient_address=destination, amount=amount,
+                                  nonce=a.chain.get_nonce(address), private_key=sender['private_key'],
+                                  public_key=sender['public_key'])
+                      tx = sign_transaction(**{k:v for k,v in args.items() if k in inspect.signature(sign_transaction).parameters})
+                      assert verify_transaction(tx)
+                      await pa.publish_transaction(tx)
+                      async def pending():
+                          return all(n.get_pending_transactions() == [tx] for n in (a,b,c))
+                      await wait_for(pending, 'TRANSACTION RELAYED TO ALL NODES')
+                      await pa.broadcast('transaction', tx)
+                      await asyncio.sleep(0.3)
+                      assert await pending()
+                      assert await connected()
+                      print('DUPLICATE RELAY CHECK PASSED')
+                      second = await mine()
+                      async def height_two():
+                          return all(n.chain.get_height() == 2 for n in (a,b,c))
+                      await wait_for(height_two, 'SECOND BLOCK RELAYED')
+                      assert tx in second['transactions']
+                      for n in (a,b,c):
+                          assert n.validate()
+                          assert n.get_status()['latest_hash'] == second['hash']
+                          assert n.chain.get_balance(destination) == amount
+                          assert not n.get_pending_transactions()
+                          assert n.get_emission_status() == a.get_emission_status()
+                      print('THREE NODE GOSSIP VERIFIED')
+                  finally:
+                      await asyncio.gather(pa.stop(), pb.stop(), pc.stop())
+                      for task in tasks:
+                          task.cancel()
+                      await asyncio.gather(*tasks, return_exceptions=True)
+
+          asyncio.run(main())
+          PY
