@@ -1,6 +1,9 @@
 
-from rewards import REWARD_POOL
+from emission import ALLOCATIONS
 from consensus import TARGET_BLOCK_TIME
+
+
+REWARD_POOL = ALLOCATIONS["mining_and_ai"]
 
 YEARS_PER_EPOCH = 4
 TOTAL_YEARS = 20
