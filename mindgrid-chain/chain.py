@@ -354,10 +354,11 @@ class MindGridChain:
                 raise ValueError("Invalid checkpoint sequence")
             return self._get_finalized_validators(blocks, previous)
         _, _, _, _, stakes = self.replay(blocks[:height])
-        locked = stakes.get_active_validators()
-        if any(locked.get(a, 0) != w for a, w in initial.items()):
-            raise ValueError("Initial validator stake mismatch")
-        return dict(initial)
+        from validator_set import validate_initial_stakes
+        validated = validate_initial_stakes(stakes.get_active_validators())
+        if validated != initial:
+            raise ValueError("Initial validator configuration mismatch")
+        return validated
 
     def get_network_vote_context(self):
         from finality import validator_set_commitment
