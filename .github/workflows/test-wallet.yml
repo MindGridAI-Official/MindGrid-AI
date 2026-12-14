@@ -1416,3 +1416,88 @@ jobs:
 
           asyncio.run(main())
           PY
+
+      - name: Verify network finality engine
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import copy
+          import tempfile
+          from pathlib import Path
+          from unittest.mock import patch
+          import chain as chain_module
+          import finality_config
+          import validator_set
+          from wallet import create_wallet, sign_transaction
+          from node import MindGridNode
+          from staking import MINIMUM_STAKE
+          from stake_transaction import sign_stake_transaction
+          from vote_storage import MindGridVoteStorage
+          from finality_engine import MindGridFinalityEngine
+
+          def reject(fn):
+              try:
+                  fn()
+              except ValueError:
+                  return
+              raise AssertionError('Invalid operation accepted')
+
+          with tempfile.TemporaryDirectory() as directory:
+              root = Path(directory)
+              wallets = [create_wallet() for _ in range(3)]
+              a = MindGridNode(root / 'chain.json', mining_address=wallets[0]['address'])
+              def mine():
+                  for _ in range(3):
+                      block = a.mine_block()
+                      if block is not None:
+                          return block
+                  raise RuntimeError('Mining failed')
+              while a.chain.get_balance(wallets[0]['address']) < 3 * MINIMUM_STAKE:
+                  mine()
+                  assert a.chain.get_height() <= 100
+              for w in wallets[1:]:
+                  a.submit_transaction(sign_transaction(wallets[0], w['address'], MINIMUM_STAKE, a.chain.get_nonce(wallets[0]['address'])))
+                  mine()
+              for w in wallets:
+                  a.submit_stake_transaction(sign_stake_transaction(w, 'stake', MINIMUM_STAKE, a.chain.get_nonce(w['address'])))
+              mine()
+              block = mine()
+              height = block['header']['height']
+              weights = {w['address']: MINIMUM_STAKE for w in wallets}
+              engine = MindGridFinalityEngine(a.chain)
+              reject(engine.get_context)
+              with patch.object(chain_module, 'FINALITY_ENABLED', True), patch.object(finality_config, 'FINALITY_ACTIVATION_HEIGHT', height), patch.object(validator_set, 'FINALITY_ENABLED', True), patch.object(validator_set, 'FINALITY_ACTIVATION_HEIGHT', height), patch.object(validator_set, 'INITIAL_VALIDATORS', weights):
+                  context = engine.get_context()
+                  assert context['active_stakes'] == weights
+                  assert context['block_hash'] == block['hash']
+                  args = tuple(context[k] for k in ('block_hash','height','round','previous_hash','config_hash','validator_set_hash'))
+                  storage = MindGridVoteStorage(root / 'votes.db')
+                  votes = [storage.sign_and_store_network(w, *args) for w in wallets]
+                  stale = dict(context, height=height+1)
+                  reject(lambda: engine.submit_vote(stale, votes[0]))
+                  invalid = copy.deepcopy(votes[0])
+                  sig = invalid['signature']
+                  invalid['signature'] = ('0' if sig[0] != '0' else '1') + sig[1:]
+                  reject(lambda: engine.submit_vote(context, invalid))
+                  assert engine.submit_vote(context, votes[0]) == {'added': True, 'certificate': None}
+                  assert engine.submit_vote(context, votes[0]) == {'added': False, 'certificate': None}
+                  assert engine.submit_vote(context, votes[1])['certificate'] is None
+                  assert not engine.get_status()['quorum']
+                  result = engine.submit_vote(context, votes[2])
+                  cert = result['certificate']
+                  assert result['added'] and cert is not None
+                  assert engine.get_status()['quorum']
+                  assert a.chain.verify_network_checkpoint(cert) == cert
+                  assert a.get_network_finality_history() == []
+                  assert a.submit_network_checkpoint(cert)
+                  assert engine.get_context() is None
+                  reject(lambda: engine.submit_vote(context, votes[0]))
+                  restored = MindGridNode(root / 'chain.json')
+                  assert restored.validate()
+                  assert restored.get_network_finality_history() == [cert]
+                  mine()
+                  assert engine.get_context()['height'] == height + 1
+                  assert not engine.get_status()['quorum']
+                  print('FINALITY ENGINE QUORUM, STALE VOTE REJECTION AND CERTIFICATE PERSISTENCE VERIFIED')
+          assert finality_config.FINALITY_ENABLED is False
+          PY
