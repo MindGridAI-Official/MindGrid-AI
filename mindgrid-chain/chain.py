@@ -34,6 +34,8 @@ from reward_state import RewardState
 from reward_claims import validate_claims
 from reward_proofs import verify_reward_proof
 from fork_choice import MindGridForkChoice
+from stake_state import MindGridStakeState
+from stake_transaction import verify_stake_transaction
 
 from issuance import (
     validate_scheduled_issuance,
@@ -60,6 +62,7 @@ class MindGridChain:
         self.nonces = {}
         self.total_supply = 0
         self.reward_state = RewardState()
+        self.stake_state = MindGridStakeState()
 
         self.fork_choice = MindGridForkChoice(self)
 
@@ -131,6 +134,30 @@ class MindGridChain:
         )
 
         nonces[sender] = nonce + 1
+
+    @staticmethod
+    def apply_operation(tx, balances, nonces, stakes, height):
+        if not isinstance(tx, dict) or tx.get("type") != "stake_transaction":
+            return MindGridChain.apply_transaction(tx, balances, nonces)
+        if not verify_stake_transaction(tx):
+            raise ValueError("Invalid stake signature")
+        address = tx["address"]
+        nonce = tx["nonce"]
+        if nonce != nonces.get(address, 0):
+            raise ValueError("Invalid transaction nonce")
+        amount = tx["amount"]
+        balance = balances.get(address, 0)
+        if tx["action"] == "stake":
+            stakes.lock_stake(address, amount, balance)
+            balances[address] = balance - amount
+        elif tx["action"] == "unbond":
+            stakes.request_unbonding(address, amount, height)
+        elif tx["action"] == "release":
+            released = stakes.release_stake(address, height)
+            balances[address] = balance + released
+        else:
+            raise ValueError("Unknown stake action")
+        nonces[address] = nonce + 1
 
     @staticmethod
     def apply_rewards(
@@ -207,6 +234,7 @@ class MindGridChain:
         nonces = {}
         supply = 0
         reward_state = RewardState()
+        stakes = MindGridStakeState()
 
         headers = [blocks[0]["header"]]
 
@@ -233,10 +261,8 @@ class MindGridChain:
 
             for tx in block["transactions"]:
 
-                self.apply_transaction(
-                    tx,
-                    balances,
-                    nonces
+                self.apply_operation(
+                    tx, balances, nonces, stakes, height
                 )
 
             reward_state = self.apply_rewards(
@@ -254,14 +280,15 @@ class MindGridChain:
             if not 0 <= supply <= MAX_AMOUNT:
                 raise ValueError("Supply limit exceeded")
 
-            if sum(balances.values()) != supply:
+            if sum(balances.values()) + stakes.get_total_locked() != supply:
                 raise ValueError("Balance integrity failure")
 
             headers.append(header)
 
         reward_state.validate()
 
-        return balances, nonces, supply, reward_state
+        stakes.validate()
+        return balances, nonces, supply, reward_state, stakes
 
     def scheduled_reward(self, height, issued_rewards):
 
@@ -291,7 +318,7 @@ class MindGridChain:
 
             try:
 
-                balances, nonces, supply, rewards = (
+                balances, nonces, supply, rewards, stakes = (
                     self.replay(self.chain)
                 )
 
@@ -301,6 +328,7 @@ class MindGridChain:
                     and supply == self.total_supply
                     and rewards.snapshot()
                     == self.reward_state.snapshot()
+                    and stakes.snapshot() == self.stake_state.snapshot()
                 )
 
             except (
@@ -329,14 +357,15 @@ class MindGridChain:
 
     def _commit_chain(self, candidate, state):
 
-        balances, nonces, supply, rewards = state
+        balances, nonces, supply, rewards, stakes = state
 
         previous_state = (
             self.chain,
             self.balances,
             self.nonces,
             self.total_supply,
-            self.reward_state
+            self.reward_state,
+            self.stake_state
         )
 
         self.chain = candidate
@@ -344,6 +373,7 @@ class MindGridChain:
         self.nonces = nonces
         self.total_supply = supply
         self.reward_state = rewards
+        self.stake_state = stakes
 
         try:
 
@@ -356,7 +386,8 @@ class MindGridChain:
                 self.balances,
                 self.nonces,
                 self.total_supply,
-                self.reward_state
+                self.reward_state,
+                self.stake_state
             ) = previous_state
 
             raise
@@ -437,6 +468,10 @@ class MindGridChain:
                 "latest_hash": self.chain[-1]["hash"],
                 "orphaned_blocks": orphaned_blocks
             }
+
+    def get_stake_state(self):
+        with self.lock:
+            return self.stake_state.snapshot()
 
     def get_balance(self, address):
 
@@ -530,7 +565,7 @@ class MindGridChain:
 
             blocks = copy.deepcopy(payload["chain"])
 
-            balances, nonces, supply, rewards = (
+            balances, nonces, supply, rewards, stakes = (
                 self.replay(blocks)
             )
 
@@ -546,3 +581,4 @@ class MindGridChain:
             self.nonces = nonces
             self.total_supply = supply
             self.reward_state = rewards
+            self.stake_state = stakes
