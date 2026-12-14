@@ -334,13 +334,7 @@ class MindGridChain:
         _, _, _, _, stakes = self.replay(blocks[:height + 1])
         return validate_validator_set(stakes.get_active_validators())
 
-    def _validate_network_history(self, blocks, history):
-        if not isinstance(history, list):
-            raise ValueError("Invalid finality history")
-        if not history:
-            return []
-        if FINALITY_ENABLED is not True:
-            raise ValueError("Network finality disabled")
+    def _network_config(self):
         from finality_config import FINALITY_ACTIVATION_HEIGHT
         from validator_set import get_initial_validators
         activation = FINALITY_ACTIVATION_HEIGHT
@@ -352,20 +346,58 @@ class MindGridChain:
                 "round": 0
             })
         ).hexdigest()
+        return activation, initial, config_hash
+
+    def _network_vote_validators(self, blocks, height, previous, initial):
+        if previous is not None:
+            if previous["height"] != height - 1:
+                raise ValueError("Invalid checkpoint sequence")
+            return self._get_finalized_validators(blocks, previous)
+        _, _, _, _, stakes = self.replay(blocks[:height])
+        locked = stakes.get_active_validators()
+        if any(locked.get(a, 0) != w for a, w in initial.items()):
+            raise ValueError("Initial validator stake mismatch")
+        return dict(initial)
+
+    def get_network_vote_context(self):
+        from finality import validator_set_commitment
+        with self.lock:
+            if FINALITY_ENABLED is not True:
+                raise ValueError("Network finality disabled")
+            if not self.validate_chain():
+                raise ValueError("Invalid local chain")
+            activation, initial, config_hash = self._network_config()
+            height = activation + len(self._network_finality)
+            if not 1 <= height < len(self.chain):
+                return None
+            previous = self._network_finality[-1] if self._network_finality else None
+            validators = self._network_vote_validators(self.chain, height, previous, initial)
+            return {
+                "height": height, "round": 0,
+                "block_hash": self.chain[height]["hash"],
+                "previous_hash": self.chain[height - 1]["hash"],
+                "config_hash": config_hash,
+                "validator_set_hash": validator_set_commitment(validators),
+                "active_stakes": dict(validators)
+            }
+
+    def _validate_network_history(self, blocks, history):
+        if not isinstance(history, list):
+            raise ValueError("Invalid finality history")
+        if not history:
+            return []
+        if FINALITY_ENABLED is not True:
+            raise ValueError("Network finality disabled")
+        activation, initial, config_hash = self._network_config()
         self.replay(blocks)
         prepared = []
         for certificate in history:
             height = activation + len(prepared)
             if not 1 <= height < len(blocks):
                 raise ValueError("Checkpoint height outside chain")
-            if prepared:
-                validators = self._get_finalized_validators(blocks, prepared[-1])
-            else:
-                _, _, _, _, stakes = self.replay(blocks[:height])
-                locked = stakes.get_active_validators()
-                if any(locked.get(a, 0) != w for a, w in initial.items()):
-                    raise ValueError("Initial validator stake mismatch")
-                validators = initial
+            validators = self._network_vote_validators(
+                blocks, height, prepared[-1] if prepared else None, initial
+            )
             prepared.append(prepare_network_certificate(
                 certificate, validators, blocks[height]["hash"], height,
                 blocks[height - 1]["hash"], config_hash
