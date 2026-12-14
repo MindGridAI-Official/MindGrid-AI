@@ -1184,3 +1184,123 @@ jobs:
                   print('CONFLICTING FORK AND IN-PROCESS STORAGE ROLLBACK REJECTED')
           assert finality_config.FINALITY_ENABLED is False
           PY
+
+      - name: Verify three-node network checkpoint relay
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import asyncio
+          import copy
+          import hashlib
+          import tempfile
+          from pathlib import Path
+          from unittest.mock import patch
+          import chain as chain_module
+          import finality_config
+          import validator_set
+          from wallet import create_wallet, canonical, NETWORK
+          from node import MindGridNode
+          from p2p import MindGridP2P
+          from staking import MINIMUM_STAKE
+          from stake_transaction import sign_stake_transaction
+          from vote_storage import MindGridVoteStorage
+          from finality import validator_set_commitment
+
+          async def main():
+              assert finality_config.FINALITY_ENABLED is False
+              with tempfile.TemporaryDirectory() as directory:
+                  root = Path(directory)
+                  wallet = create_wallet()
+                  address = wallet['address']
+                  a = MindGridNode(root / 'a.json', mining_address=address)
+                  b = MindGridNode(root / 'b.json')
+                  c = MindGridNode(root / 'c.json')
+                  nodes = (a, b, c)
+                  def mine():
+                      for _ in range(3):
+                          block = a.mine_block()
+                          if block is not None:
+                              return block
+                      raise RuntimeError('Mining failed')
+                  while a.chain.get_balance(address) < MINIMUM_STAKE:
+                      mine()
+                      assert a.chain.get_height() <= 100
+                  a.submit_stake_transaction(sign_stake_transaction(wallet, 'stake', MINIMUM_STAKE, 0))
+                  mine()
+                  block = mine()
+                  height = block['header']['height']
+                  for n in (b, c):
+                      assert n.chain.replace_chain(a.chain.chain)['replaced']
+                  weights = {address: MINIMUM_STAKE}
+                  previous = block['header']['previous_hash']
+                  config = hashlib.sha3_256(b'MindGrid:FinalityConfig:v1:' + canonical({
+                      'network': NETWORK, 'genesis': a.chain.genesis()['hash'],
+                      'activation_height': height, 'initial_validators': weights, 'round': 0
+                  })).hexdigest()
+                  commitment = validator_set_commitment(weights)
+                  storage = MindGridVoteStorage(root / 'votes.db')
+                  def certificate(block):
+                      h = block['header']['height']
+                      prev = block['header']['previous_hash']
+                      vote = storage.sign_and_store_network(wallet, block['hash'], h, 0, prev, config, commitment)
+                      return dict(height=h, round=0, block_hash=block['hash'], previous_hash=prev,
+                                  config_hash=config, validator_set_hash=commitment, votes=[vote])
+                  cert = certificate(block)
+                  pa, pb, pc = map(MindGridP2P, nodes)
+                  tasks = []
+                  writer = None
+                  async def wait_for(check):
+                      async with asyncio.timeout(20):
+                          while not await check():
+                              await asyncio.sleep(0.05)
+                  with patch.object(chain_module, 'FINALITY_ENABLED', True), patch.object(finality_config, 'FINALITY_ACTIVATION_HEIGHT', height), patch.object(validator_set, 'FINALITY_ENABLED', True), patch.object(validator_set, 'FINALITY_ACTIVATION_HEIGHT', height), patch.object(validator_set, 'INITIAL_VALIDATORS', weights):
+                      try:
+                          server = await pb.start(host='127.0.0.1', port=0)
+                          port = server.sockets[0].getsockname()[1]
+                          tasks = [asyncio.create_task(p.connect('127.0.0.1', port)) for p in (pa, pc)]
+                          async def connected():
+                              return await pa.peer_count() == 1 and await pb.peer_count() == 2 and await pc.peer_count() == 1
+                          await wait_for(connected)
+                          bad = copy.deepcopy(cert)
+                          bad['config_hash'] = 'f' * 64
+                          try:
+                              await pa.publish_network_checkpoint(bad)
+                          except ValueError:
+                              pass
+                          else:
+                              raise AssertionError('Invalid certificate accepted')
+                          assert all(n.get_network_finality_history() == [] for n in nodes)
+                          assert await pa.publish_network_checkpoint(cert) is True
+                          async def received():
+                              return all(n.get_network_finality_history() == [cert] for n in nodes)
+                          await wait_for(received)
+                          await pa.broadcast('network_checkpoint', cert)
+                          await asyncio.sleep(0.2)
+                          assert await received()
+                          assert await connected()
+                          print('NETWORK CHECKPOINT RELAY A-B-C AND DUPLICATE SUPPRESSION VERIFIED')
+                          reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                          await pc.handshake(reader, writer)
+                          for requested, expected in ((height, cert), (height+1, None)):
+                              await pc.send_message(writer, 'get_network_checkpoint', {'height': requested})
+                              response = await pc.read_message(reader)
+                              assert response['type'] == 'network_checkpoint_response'
+                              assert response['payload'] == {'height': requested, 'certificate': expected}
+                          print('CHECKPOINT REQUEST AND MISSING HEIGHT VERIFIED')
+                          for name in ('a', 'b', 'c'):
+                              restored = MindGridNode(root / (name + '.json'))
+                              assert restored.validate()
+                              assert restored.get_network_finality_history() == [cert]
+                          print('THREE NODE CHECKPOINT PERSISTENCE VERIFIED')
+                      finally:
+                          if writer is not None:
+                              writer.close()
+                              await writer.wait_closed()
+                          await asyncio.gather(pa.stop(), pb.stop(), pc.stop())
+                          for task in tasks:
+                              task.cancel()
+                          await asyncio.gather(*tasks, return_exceptions=True)
+              assert finality_config.FINALITY_ENABLED is False
+
+          asyncio.run(main())
+          PY
