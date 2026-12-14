@@ -1501,3 +1501,105 @@ jobs:
                   print('FINALITY ENGINE QUORUM, STALE VOTE REJECTION AND CERTIFICATE PERSISTENCE VERIFIED')
           assert finality_config.FINALITY_ENABLED is False
           PY
+
+      - name: Verify three-node network voting and automatic finalization
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import copy
+          import asyncio
+          from p2p import MindGridP2P
+          import tempfile
+          from pathlib import Path
+          from unittest.mock import patch
+          import chain as chain_module
+          import finality_config
+          import validator_set
+          from wallet import create_wallet, sign_transaction
+          from node import MindGridNode
+          from staking import MINIMUM_STAKE
+          from stake_transaction import sign_stake_transaction
+          from vote_storage import MindGridVoteStorage
+          from finality_engine import MindGridFinalityEngine
+
+          async def main():
+              with tempfile.TemporaryDirectory() as directory:
+                  root = Path(directory)
+                  wallets = [create_wallet() for _ in range(3)]
+                  a = MindGridNode(root / 'a.json', mining_address=wallets[0]['address'])
+                  def mine():
+                      for _ in range(3):
+                          block = a.mine_block()
+                          if block is not None:
+                              return block
+                      raise RuntimeError('Mining failed')
+                  while a.chain.get_balance(wallets[0]['address']) < 3 * MINIMUM_STAKE:
+                      mine()
+                      assert a.chain.get_height() <= 100
+                  for w in wallets[1:]:
+                      a.submit_transaction(sign_transaction(wallets[0], w['address'], MINIMUM_STAKE, a.chain.get_nonce(wallets[0]['address'])))
+                      mine()
+                  for w in wallets:
+                      a.submit_stake_transaction(sign_stake_transaction(w, 'stake', MINIMUM_STAKE, a.chain.get_nonce(w['address'])))
+                  mine()
+                  block = mine()
+                  height = block['header']['height']
+                  b, c = [MindGridNode(root / (name + '.json')) for name in ('b', 'c')]
+                  for n in (b,c):
+                      assert n.chain.replace_chain(a.chain.chain)['replaced']
+                  weights = {w['address']: MINIMUM_STAKE for w in wallets}
+                  with patch.object(chain_module, 'FINALITY_ENABLED', True), patch.object(finality_config, 'FINALITY_ACTIVATION_HEIGHT', height), patch.object(validator_set, 'FINALITY_ENABLED', True), patch.object(validator_set, 'FINALITY_ACTIVATION_HEIGHT', height), patch.object(validator_set, 'INITIAL_VALIDATORS', weights):
+                      nodes = (a,b,c)
+                      context = a.chain.get_network_vote_context()
+                      assert context['active_stakes'] == weights
+                      assert all(n.chain.get_network_vote_context() == context for n in nodes)
+                      args = tuple(context[k] for k in ('block_hash','height','round','previous_hash','config_hash','validator_set_hash'))
+                      votes = [MindGridVoteStorage(root / f'votes-{i}.db').sign_and_store_network(w, *args) for i,w in enumerate(wallets)]
+                      pa,pb,pc = map(MindGridP2P,nodes)
+                      tasks = []
+                      async def wait_for(check):
+                          async with asyncio.timeout(20):
+                              while not await check():
+                                  await asyncio.sleep(0.05)
+                      try:
+                          server = await pb.start(host='127.0.0.1',port=0)
+                          port = server.sockets[0].getsockname()[1]
+                          tasks = [asyncio.create_task(p.connect('127.0.0.1',port)) for p in (pa,pc)]
+                          async def connected():
+                              return await pa.peer_count() == 1 and await pb.peer_count() == 2 and await pc.peer_count() == 1
+                          await wait_for(connected)
+                          invalid = copy.deepcopy(votes[0])
+                          sig = invalid['signature']
+                          invalid['signature'] = ('0' if sig[0] != '0' else '1') + sig[1:]
+                          try:
+                              await pa.publish_network_vote(context, invalid)
+                          except ValueError:
+                              pass
+                          else:
+                              raise AssertionError('Invalid vote accepted')
+                          assert (await pa.publish_network_vote(context,votes[0]))['added']
+                          assert (await pc.publish_network_vote(context,votes[1]))['added']
+                          assert all(not n.get_network_finality_history() for n in nodes)
+                          await pb.publish_network_vote(context,votes[2])
+                          async def finalized():
+                              return all(len(n.get_network_finality_history()) == 1 for n in nodes)
+                          await wait_for(finalized)
+                          for n in nodes:
+                              cert = n.get_network_finality_history()[0]
+                              assert cert['block_hash'] == block['hash']
+                              assert {v['validator'] for v in cert['votes']} == set(weights)
+                              assert n.validate()
+                          assert await connected()
+                          for name in ('a','b','c'):
+                              restored = MindGridNode(root / (name + '.json'))
+                              assert restored.validate()
+                              assert restored.get_network_finality_history() == a.get_network_finality_history()
+                          print('THREE VALIDATORS: NETWORK VOTING, QUORUM AND PERSISTENCE VERIFIED')
+                      finally:
+                          await asyncio.gather(pa.stop(),pb.stop(),pc.stop())
+                          for task in tasks:
+                              task.cancel()
+                          await asyncio.gather(*tasks,return_exceptions=True)
+
+          asyncio.run(main())
+          PY
