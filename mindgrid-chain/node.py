@@ -1,0 +1,155 @@
+
+import copy
+import time
+import threading
+
+from chain import MindGridChain
+from mempool import MindGridMempool
+from miner import MindGridMiner
+from wallet import NETWORK, valid_address
+from consensus import PROTOCOL_VERSION
+
+
+class MindGridNode:
+
+    def __init__(self, chain_path, mining_address=None):
+
+        self.chain = MindGridChain(chain_path)
+        self.mempool = MindGridMempool(self.chain)
+
+        self.lock = threading.RLock()
+        self.started_at = int(time.time())
+
+        self.miner = None
+
+        if mining_address is not None:
+            self.configure_miner(mining_address)
+
+    def configure_miner(self, address):
+
+        if not valid_address(address):
+            raise ValueError("Invalid mining address")
+
+        with self.lock:
+
+            if self.miner is not None:
+                self.miner.stop()
+
+            self.miner = MindGridMiner(
+                self.chain,
+                address,
+                self.mempool
+            )
+
+    def submit_transaction(self, transaction):
+
+        return self.mempool.add_transaction(
+            transaction
+        )
+
+    def submit_block(self, block):
+
+        block = copy.deepcopy(block)
+
+        with self.chain.lock:
+
+            block_hash = self.chain.add_block(
+                block,
+                int(time.time())
+            )
+
+            self.mempool.remove_confirmed(
+                block["transactions"]
+            )
+
+            return block_hash
+
+    def mine_block(self):
+
+        with self.lock:
+
+            miner = self.miner
+
+        if miner is None:
+            raise ValueError("Miner not configured")
+
+        return miner.mine_block()
+
+    def stop_mining(self):
+
+        with self.lock:
+
+            if self.miner is not None:
+                self.miner.stop()
+
+    def get_balance(self, address):
+
+        if not valid_address(address):
+            raise ValueError("Invalid address")
+
+        with self.chain.lock:
+
+            return {
+                "address": address,
+                "confirmed": self.chain.get_balance(address),
+                "pending": self.mempool.get_pending_balance(address),
+                "nonce": self.chain.get_nonce(address),
+                "pending_nonce": self.mempool.get_pending_nonce(address)
+            }
+
+    def get_block(self, height):
+
+        if type(height) is not int or height < 0:
+            raise ValueError("Invalid block height")
+
+        with self.chain.lock:
+
+            if height >= len(self.chain.chain):
+                return None
+
+            return copy.deepcopy(
+                self.chain.chain[height]
+            )
+
+    def get_blocks(self, start_height, limit=100):
+
+        if type(start_height) is not int or start_height < 0:
+            raise ValueError("Invalid start height")
+
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Invalid block limit")
+
+        with self.chain.lock:
+
+            return copy.deepcopy(
+                self.chain.chain[
+                    start_height:start_height + limit
+                ]
+            )
+
+    def get_pending_transactions(self, limit=100):
+
+        return self.mempool.get_transactions(limit)
+
+    def get_emission_status(self):
+
+        return self.chain.get_emission_status()
+
+    def get_status(self):
+
+        with self.chain.lock:
+
+            return {
+                "network": NETWORK,
+                "protocol_version": PROTOCOL_VERSION,
+                "height": self.chain.get_height(),
+                "latest_hash": self.chain.chain[-1]["hash"],
+                "genesis_hash": self.chain.chain[0]["hash"],
+                "total_supply": self.chain.get_total_supply(),
+                "pending_transactions": self.mempool.size(),
+                "uptime": int(time.time()) - self.started_at
+            }
+
+    def validate(self):
+
+        return self.chain.validate_chain()
