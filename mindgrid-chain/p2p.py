@@ -1,7 +1,9 @@
-
 import asyncio
 import json
 import time
+
+from collections import OrderedDict
+from hashlib import sha3_256
 
 from wallet import NETWORK, canonical
 from consensus import PROTOCOL_VERSION
@@ -11,6 +13,7 @@ DEFAULT_PORT = 18444
 MAX_MESSAGE_BYTES = 4_194_304
 MAX_PEERS = 32
 MESSAGE_TIMEOUT = 30
+MAX_SEEN_MESSAGES = 20000
 
 
 class MindGridP2P:
@@ -21,6 +24,8 @@ class MindGridP2P:
         self.server = None
         self.peers = {}
         self.lock = asyncio.Lock()
+        self.seen = OrderedDict()
+        self.processing = set()
 
     def create_message(self, message_type, payload):
 
@@ -30,6 +35,25 @@ class MindGridP2P:
             "type": message_type,
             "payload": payload
         }
+
+    def message_id(self, message_type, payload):
+
+        return sha3_256(
+            canonical(
+                self.create_message(
+                    message_type,
+                    payload
+                )
+            )
+        ).hexdigest()
+
+    def remember_message(self, message_id):
+
+        self.seen[message_id] = None
+        self.seen.move_to_end(message_id)
+
+        while len(self.seen) > MAX_SEEN_MESSAGES:
+            self.seen.popitem(last=False)
 
     async def send_message(
         self,
@@ -45,8 +69,8 @@ class MindGridP2P:
 
         data = canonical(message)
 
-        if len(data) > MAX_MESSAGE_BYTES:
-            raise ValueError("Message too large")
+        if not 0 < len(data) <= MAX_MESSAGE_BYTES:
+            raise ValueError("Invalid message size")
 
         writer.write(
             len(data).to_bytes(4, "big") + data
@@ -93,6 +117,9 @@ class MindGridP2P:
         if message["version"] != PROTOCOL_VERSION:
             raise ValueError("Wrong protocol version")
 
+        if not isinstance(message["type"], str):
+            raise ValueError("Invalid message type")
+
         return message
 
     async def handshake(self, reader, writer):
@@ -120,6 +147,81 @@ class MindGridP2P:
 
         return status
 
+    async def accept_and_relay(
+        self,
+        writer,
+        kind,
+        payload
+    ):
+
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid payload")
+
+        identifier = self.message_id(
+            kind,
+            payload
+        )
+
+        async with self.lock:
+
+            if (
+                identifier in self.seen
+                or identifier in self.processing
+            ):
+                return
+
+            self.processing.add(identifier)
+
+        try:
+
+            if kind == "transaction":
+
+                result = await asyncio.to_thread(
+                    self.node.submit_transaction,
+                    payload
+                )
+
+                response_type = "transaction_accepted"
+                response = {"txid": result}
+
+            elif kind == "block":
+
+                result = await asyncio.to_thread(
+                    self.node.submit_block,
+                    payload
+                )
+
+                response_type = "block_accepted"
+                response = {"hash": result}
+
+            else:
+
+                raise ValueError("Unsupported relay type")
+
+            async with self.lock:
+                self.remember_message(identifier)
+
+            await self.broadcast(
+                kind,
+                payload,
+                exclude=writer
+            )
+
+            if writer is not None:
+
+                await self.send_message(
+                    writer,
+                    response_type,
+                    response
+                )
+
+            return result
+
+        finally:
+
+            async with self.lock:
+                self.processing.discard(identifier)
+
     async def handle_message(self, writer, message):
 
         kind = message["type"]
@@ -146,9 +248,9 @@ class MindGridP2P:
             if not isinstance(payload, dict):
                 raise ValueError("Invalid block request")
 
-            height = payload["height"]
-
-            block = self.node.get_block(height)
+            block = self.node.get_block(
+                payload["height"]
+            )
 
             await self.send_message(
                 writer,
@@ -156,30 +258,12 @@ class MindGridP2P:
                 block
             )
 
-        elif kind == "transaction":
+        elif kind in {"transaction", "block"}:
 
-            txid = await asyncio.to_thread(
-                self.node.submit_transaction,
-                payload
-            )
-
-            await self.send_message(
+            await self.accept_and_relay(
                 writer,
-                "transaction_accepted",
-                {"txid": txid}
-            )
-
-        elif kind == "block":
-
-            block_hash = await asyncio.to_thread(
-                self.node.submit_block,
+                kind,
                 payload
-            )
-
-            await self.send_message(
-                writer,
-                "block_accepted",
-                {"hash": block_hash}
             )
 
         elif kind in {
@@ -216,7 +300,6 @@ class MindGridP2P:
             )
 
             async with self.lock:
-
                 self.peers[writer] = status
 
             while True:
@@ -247,7 +330,6 @@ class MindGridP2P:
             if registered:
 
                 async with self.lock:
-
                     self.peers.pop(writer, None)
 
             writer.close()
@@ -274,7 +356,11 @@ class MindGridP2P:
 
         return self.server
 
-    async def connect(self, host, port=DEFAULT_PORT):
+    async def connect(
+        self,
+        host,
+        port=DEFAULT_PORT
+    ):
 
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, port),
@@ -283,7 +369,35 @@ class MindGridP2P:
 
         await self.handle_peer(reader, writer)
 
-    async def broadcast(self, message_type, payload):
+    async def send_to_peer(
+        self,
+        writer,
+        message_type,
+        payload
+    ):
+
+        try:
+
+            await self.send_message(
+                writer,
+                message_type,
+                payload
+            )
+
+        except (
+            ConnectionError,
+            asyncio.TimeoutError,
+            OSError
+        ):
+
+            writer.close()
+
+    async def broadcast(
+        self,
+        message_type,
+        payload,
+        exclude=None
+    ):
 
         if message_type not in {
             "block",
@@ -291,31 +405,58 @@ class MindGridP2P:
         }:
             raise ValueError("Invalid broadcast type")
 
+        identifier = self.message_id(
+            message_type,
+            payload
+        )
+
         async with self.lock:
+
+            self.remember_message(identifier)
 
             writers = [
                 writer
                 for writer, status in self.peers.items()
                 if status is not None
+                and writer is not exclude
+                and not writer.is_closing()
             ]
 
-        for writer in writers:
+        if writers:
 
-            try:
+            await asyncio.gather(
+                *[
+                    self.send_to_peer(
+                        writer,
+                        message_type,
+                        payload
+                    )
+                    for writer in writers
+                ]
+            )
 
-                await self.send_message(
-                    writer,
-                    message_type,
-                    payload
-                )
+    async def publish_transaction(self, transaction):
 
-            except (
-                ConnectionError,
-                asyncio.TimeoutError,
-                OSError
-            ):
+        return await self.accept_and_relay(
+            None,
+            "transaction",
+            transaction
+        )
 
-                writer.close()
+    async def mine_and_broadcast(self):
+
+        block = await asyncio.to_thread(
+            self.node.mine_block
+        )
+
+        if block is not None:
+
+            await self.broadcast(
+                "block",
+                block
+            )
+
+        return block
 
     async def peer_count(self):
 
@@ -335,11 +476,9 @@ class MindGridP2P:
             self.server = None
 
         async with self.lock:
-
             writers = list(self.peers)
 
         for writer in writers:
-
             writer.close()
 
         for writer in writers:
