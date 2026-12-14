@@ -357,3 +357,69 @@ jobs:
 
           asyncio.run(main())
           PY
+
+      - name: Verify Fork Choice and chain reorganization
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import asyncio
+          import tempfile
+          from pathlib import Path
+          from wallet import create_wallet
+          from node import MindGridNode
+          from p2p import MindGridP2P
+          from sync import MindGridSync
+
+          async def mine(node):
+              for _ in range(10):
+                  block = await asyncio.to_thread(node.mine_block)
+                  if block is not None:
+                      return block
+              raise RuntimeError("Mining failed")
+
+          async def main():
+              address_a = create_wallet()["address"]
+              address_b = create_wallet()["address"]
+              with tempfile.TemporaryDirectory() as directory:
+                  root = Path(directory)
+                  a = MindGridNode(root / "a.json", mining_address=address_a)
+                  b = MindGridNode(root / "b.json", mining_address=address_b)
+                  await mine(a)
+                  await mine(b)
+                  original = b.get_status()
+                  assert a.get_status()["latest_hash"] != original["latest_hash"]
+                  assert a.get_status()["cumulative_work"] == original["cumulative_work"]
+                  pa, pb = MindGridP2P(a), MindGridP2P(b)
+                  server = await pa.start(host="127.0.0.1", port=0)
+                  port = server.sockets[0].getsockname()[1]
+                  try:
+                      sync = MindGridSync(pb)
+                      result = await sync.synchronize("127.0.0.1", port)
+                      assert result["status"] == "no_update"
+                      assert b.get_status()["latest_hash"] == original["latest_hash"]
+                      print("EQUAL WORK: CURRENT CHAIN RETAINED")
+                      await mine(a)
+                      result = await sync.synchronize("127.0.0.1", port)
+                      assert result["status"] == "synchronized"
+                      assert result["common_ancestor"] == 0
+                      assert result["rollback_blocks"] == 1
+                      assert b.get_status()["latest_hash"] == a.get_status()["latest_hash"]
+                      assert b.chain.get_balance(address_b) == 0
+                      assert b.chain.get_balance(address_a) == a.chain.get_balance(address_a)
+                      assert b.get_emission_status() == a.get_emission_status()
+                      assert b.validate()
+                      restored = MindGridNode(root / "b.json")
+                      assert restored.validate()
+                      assert restored.get_status()["latest_hash"] == a.get_status()["latest_hash"]
+                      assert restored.get_emission_status() == a.get_emission_status()
+                      assert restored.chain.get_balance(address_b) == 0
+                      assert restored.chain.get_balance(address_a) == a.chain.get_balance(address_a)
+                      print("FORK CHOICE VERIFIED")
+                      print("BALANCES AND EMISSION VERIFIED")
+                      print("REORGANIZATION STORAGE VERIFIED")
+                  finally:
+                      await pb.stop()
+                      await pa.stop()
+
+          asyncio.run(main())
+          PY
