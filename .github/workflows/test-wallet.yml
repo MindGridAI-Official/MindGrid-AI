@@ -976,3 +976,49 @@ jobs:
 
           asyncio.run(main())
           PY
+
+      - name: Verify disabled network finality and storage compatibility
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import json
+          import tempfile
+          from pathlib import Path
+          from chain import MindGridChain
+          from finality_config import FINALITY_ENABLED
+
+          def reject(fn):
+              try:
+                  fn()
+              except ValueError:
+                  return
+              raise AssertionError('Invalid operation accepted')
+
+          assert FINALITY_ENABLED is False
+          with tempfile.TemporaryDirectory() as directory:
+              path = Path(directory) / 'chain.json'
+              chain = MindGridChain(path)
+              chain.save()
+              original = json.loads(path.read_text())
+              assert original['network_finality'] == []
+              assert MindGridChain(path).get_network_finality_history() == []
+              reject(lambda: chain.verify_network_checkpoint({}))
+              assert chain.get_network_finality_history() == []
+              for invalid in ([{}], None, {}, 'invalid'):
+                  payload = dict(original, network_finality=invalid)
+                  path.write_text(json.dumps(payload))
+                  reject(lambda: MindGridChain(path))
+              legacy = dict(original)
+              del legacy['network_finality']
+              path.write_text(json.dumps(legacy))
+              restored = MindGridChain(path)
+              assert restored.validate_chain()
+              assert restored.get_network_finality_history() == []
+              restored.save()
+              assert json.loads(path.read_text())['network_finality'] == []
+              del legacy['checkpoint']
+              path.write_text(json.dumps(legacy))
+              assert MindGridChain(path).validate_chain()
+              print('LEGACY STORAGE AND DISABLED FINALITY VERIFIED')
+              print('INVALID FINALITY HISTORY REJECTED')
+          PY
