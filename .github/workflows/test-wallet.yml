@@ -795,3 +795,43 @@ jobs:
           assert weighted_pool.has_quorum(h)
           print('STAKE-WEIGHTED QUORUM VERIFIED')
           PY
+
+      - name: Verify persistent validator vote storage
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import tempfile
+          import subprocess
+          import sys
+          from pathlib import Path
+          from wallet import create_wallet
+          from staking import verify_vote
+          from vote_storage import MindGridVoteStorage
+
+          wallet = create_wallet()
+          address = wallet['address']
+          h, other = 'a' * 64, 'b' * 64
+          with tempfile.TemporaryDirectory() as directory:
+              path = Path(directory) / 'votes.db'
+              storage = MindGridVoteStorage(path)
+              assert storage.get_vote(address, 1, 0) is None
+              vote = storage.sign_and_store(wallet, h, 1, 0)
+              assert verify_vote(vote, h, 1, 0)
+              assert storage.sign_and_store(wallet, h, 1, 0) == vote
+              del storage
+              restored = MindGridVoteStorage(path)
+              assert restored.get_vote(address, 1, 0)['vote'] == vote
+              assert restored.sign_and_store(wallet, h, 1, 0) == vote
+              try:
+                  restored.sign_and_store(wallet, other, 1, 0)
+              except ValueError as exc:
+                  assert str(exc) == 'Conflicting vote prohibited'
+              else:
+                  raise AssertionError('Conflicting vote accepted')
+              assert restored.get_vote(address, 1, 0)['block_hash'] == h
+              child = "from vote_storage import MindGridVoteStorage; import sys; assert MindGridVoteStorage(sys.argv[1]).get_vote(sys.argv[2], 1, 0)['block_hash'] == sys.argv[3]"
+              subprocess.run([sys.executable, '-c', child, str(path), address, h], check=True)
+              assert verify_vote(restored.sign_and_store(wallet, other, 2, 0), other, 2, 0)
+              print('VOTE STORAGE AND PROCESS RESTART VERIFIED')
+              print('CONFLICTING VOTE REJECTED AFTER REOPENING DATABASE')
+          PY
