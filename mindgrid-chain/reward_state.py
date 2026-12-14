@@ -33,6 +33,9 @@ class RewardState:
         ):
             raise ValueError("Reward state mismatch")
 
+        if not isinstance(self.used_proofs, set):
+            raise ValueError("Invalid proof history")
+
         for proof_id in self.used_proofs:
 
             if not valid_hash(proof_id):
@@ -57,6 +60,67 @@ class RewardState:
             "used_proofs": sorted(self.used_proofs)
         }
 
+    def clone(self):
+
+        return self.restore(self.snapshot())
+
+    def total_issued(self):
+
+        self.validate()
+
+        return sum(self.issued.values())
+
+    def prepare_reward_update(
+        self,
+        rewards,
+        proof_ids
+    ):
+
+        self.validate()
+
+        if not isinstance(rewards, dict):
+            raise ValueError("Invalid rewards")
+
+        if set(rewards) != set(REWARD_TYPES):
+            raise ValueError("Invalid reward categories")
+
+        if not isinstance(proof_ids, list):
+            raise ValueError("Invalid proof list")
+
+        candidate = self.clone()
+
+        for proof_id in proof_ids:
+
+            if not valid_hash(proof_id):
+                raise ValueError("Invalid proof ID")
+
+            if candidate.is_used(proof_id):
+                raise ValueError("Duplicate reward proof")
+
+            candidate.used_proofs.add(proof_id)
+
+        total = 0
+
+        for category, amount in rewards.items():
+
+            if type(amount) is not int or amount < 0:
+                raise ValueError("Invalid reward amount")
+
+            candidate.issued_rewards[category] += amount
+            total += amount
+
+        if total > 0 and not proof_ids:
+            raise ValueError("Missing reward proofs")
+
+        if total == 0 and proof_ids:
+            raise ValueError("Empty reward")
+
+        candidate.issued[REWARD_CATEGORY] += total
+
+        candidate.validate()
+
+        return candidate
+
     @classmethod
     def restore(cls, data):
 
@@ -69,6 +133,12 @@ class RewardState:
             "used_proofs"
         }:
             raise ValueError("Invalid state fields")
+
+        if not isinstance(data["issued"], dict):
+            raise ValueError("Invalid issuance data")
+
+        if not isinstance(data["issued_rewards"], dict):
+            raise ValueError("Invalid reward data")
 
         if not isinstance(data["used_proofs"], list):
             raise ValueError("Invalid proof history")
