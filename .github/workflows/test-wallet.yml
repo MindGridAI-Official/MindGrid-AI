@@ -32,20 +32,39 @@ jobs:
       - name: Test blockchain
         run: python mindgrid-chain/chain.py
 
-      - name: Verify mining and emission
+      - name: Verify mining and transactions
         working-directory: mindgrid-chain
         run: |
           python - <<'PY'
           import tempfile
+          import inspect
           from pathlib import Path
 
-          from wallet import create_wallet, DECIMALS
+          from wallet import (
+              create_wallet,
+              sign_transaction,
+              verify_transaction,
+              DECIMALS
+          )
+
           from chain import MindGridChain
           from miner import MindGridMiner
           from rewards import available_rewards
 
-          wallet = create_wallet()
-          address = wallet["address"]
+          UNIT = 10 ** DECIMALS
+
+          sender = create_wallet()
+          recipient = create_wallet()
+
+          sender_address = sender["address"]
+          recipient_address = recipient["address"]
+
+          def mine(miner):
+              for attempt in range(10):
+                  block = miner.mine_block()
+                  if block is not None:
+                      return block
+              raise RuntimeError("Mining failed")
 
           with tempfile.TemporaryDirectory() as directory:
 
@@ -57,46 +76,146 @@ jobs:
               assert chain.get_total_supply() == 0
               assert chain.validate_chain()
 
-              expected = available_rewards(
+              miner = MindGridMiner(
+                  chain,
+                  sender_address
+              )
+
+              first_reward = available_rewards(
                   1,
                   chain.reward_state.issued_rewards
               )["pow"]
 
-              assert expected > 0
-
-              miner = MindGridMiner(chain, address)
-
-              block = None
-
-              for attempt in range(20):
-                  block = miner.mine_block()
-                  if block is not None:
-                      break
-
-              assert block is not None, "Mining failed"
+              first_block = mine(miner)
 
               assert chain.get_height() == 1
-              assert chain.get_balance(address) == expected
-              assert chain.get_total_supply() == expected
+              assert chain.get_balance(sender_address) == first_reward
+              assert chain.get_total_supply() == first_reward
+
+              print("FIRST BLOCK VERIFIED")
+              print("MINING REWARD:", first_reward / UNIT)
+
+              amount = 10 * UNIT
+
+              assert first_reward >= amount
+
+              nonce = chain.get_nonce(sender_address)
+
+              arguments = {
+                  "wallet": sender,
+                  "sender_wallet": sender,
+                  "sender": sender_address,
+                  "sender_address": sender_address,
+                  "recipient": recipient_address,
+                  "recipient_address": recipient_address,
+                  "amount": amount,
+                  "nonce": nonce,
+                  "private_key": sender["private_key"],
+                  "public_key": sender["public_key"]
+              }
+
+              signature = inspect.signature(sign_transaction)
+
+              kwargs = {}
+
+              for name, parameter in signature.parameters.items():
+
+                  if name in arguments:
+                      kwargs[name] = arguments[name]
+
+                  elif parameter.default is inspect.Parameter.empty:
+                      raise RuntimeError(
+                          "Unsupported signing parameter: " + name
+                      )
+
+              transaction = sign_transaction(**kwargs)
+
+              assert verify_transaction(transaction)
+
+              txid = miner.submit_transaction(transaction)
+
+              assert miner.pending_transactions() == 1
+
+              assert miner.get_pending_balance(
+                  recipient_address
+              ) == amount
+
+              try:
+                  miner.submit_transaction(transaction)
+              except ValueError:
+                  print("DUPLICATE TRANSACTION REJECTED")
+              else:
+                  raise AssertionError("Duplicate accepted")
+
+              second_reward = available_rewards(
+                  2,
+                  chain.reward_state.issued_rewards
+              )["pow"]
+
+              second_block = mine(miner)
+
+              assert chain.get_height() == 2
+
+              assert transaction in second_block["transactions"]
+
+              assert chain.get_balance(
+                  recipient_address
+              ) == amount
+
+              assert chain.get_balance(
+                  sender_address
+              ) == first_reward + second_reward - amount
+
+              assert chain.get_total_supply() == (
+                  first_reward + second_reward
+              )
+
+              assert chain.get_nonce(sender_address) == nonce + 1
+
+              assert miner.pending_transactions() == 0
+
               assert chain.validate_chain()
+
+              try:
+                  miner.submit_transaction(transaction)
+              except ValueError:
+                  print("TRANSACTION REPLAY REJECTED")
+              else:
+                  raise AssertionError("Replay accepted")
 
               restored = MindGridChain(path)
 
-              assert restored.get_height() == 1
-              assert restored.get_balance(address) == expected
-              assert restored.get_total_supply() == expected
+              assert restored.get_height() == 2
+
+              assert restored.get_balance(
+                  recipient_address
+              ) == amount
+
+              assert restored.get_balance(
+                  sender_address
+              ) == chain.get_balance(sender_address)
+
               assert restored.validate_chain()
 
               status = restored.get_emission_status()
 
-              assert status["issued_rewards"]["pow"] == expected
+              assert status["issued_rewards"]["pow"] == (
+                  first_reward + second_reward
+              )
+
               assert status["issued_rewards"]["pos"] == 0
               assert status["issued_rewards"]["ai_compute"] == 0
 
-              print("BLOCK MINED SUCCESSFULLY")
-              print("BLOCK HASH:", block["hash"])
-              print("WALLET ADDRESS:", address)
-              print("BALANCE:", expected / 10**DECIMALS, "MGRD")
+              print("TRANSACTION ID:", txid)
+              print("TRANSFER:", amount / UNIT, "MGRD")
+              print("SENDER BALANCE:",
+                    restored.get_balance(sender_address) / UNIT)
+              print("RECIPIENT BALANCE:",
+                    restored.get_balance(recipient_address) / UNIT)
+              print("TOTAL SUPPLY:",
+                    restored.get_total_supply() / UNIT)
+              print("TRANSACTION VERIFIED")
               print("STORAGE VERIFIED")
               print("EMISSION VERIFIED")
+              print("ALL CHECKS PASSED")
           PY
