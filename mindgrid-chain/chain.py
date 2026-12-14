@@ -23,7 +23,6 @@ from consensus import (
 
 from finality import prepare_certificate, prepare_network_certificate
 from finality_config import FINALITY_ENABLED
-from finality_state import MindGridFinalityState
 from block import validate_block
 from difficulty import expected_target, INITIAL_TARGET
 
@@ -69,7 +68,7 @@ class MindGridChain:
         self.stake_state = MindGridStakeState()
 
         self._checkpoint = None
-        self._network_finality = MindGridFinalityState()
+        self._network_finality = []
         self.fork_choice = MindGridForkChoice(self)
 
         if self.path.exists():
@@ -312,7 +311,7 @@ class MindGridChain:
         )
 
     def _require_checkpoint(self, blocks):
-        history = self._network_finality.snapshot()
+        history = copy.deepcopy(self._network_finality)
         if history:
             latest = history[-1]
             height = latest["height"]
@@ -377,14 +376,14 @@ class MindGridChain:
         with self.lock:
             if FINALITY_ENABLED is not True:
                 raise ValueError("Network finality disabled")
-            history = self._network_finality.snapshot()
+            history = copy.deepcopy(self._network_finality)
             return self._validate_network_history(
                 self.chain, history + [copy.deepcopy(certificate)]
             )[-1]
 
     def get_network_finality_history(self):
         with self.lock:
-            return self._network_finality.snapshot()
+            return copy.deepcopy(self._network_finality)
 
     def get_checkpoint(self):
         with self.lock:
@@ -443,8 +442,7 @@ class MindGridChain:
                 )
 
                 self._validate_checkpoint(self.chain, self._checkpoint)
-                # Fail closed until full network history verification is implemented.
-                if self._network_finality.snapshot():
+                if self._validate_network_history(self.chain, self._network_finality) != self._network_finality:
                     return False
 
                 return (
@@ -644,7 +642,7 @@ class MindGridChain:
                 "chain": self.chain,
                 "reward_state": self.reward_state.snapshot(),
                 "checkpoint": self._checkpoint,
-                "network_finality": self._network_finality.snapshot()
+                "network_finality": copy.deepcopy(self._network_finality)
             })
 
             temp_name = None
@@ -694,10 +692,8 @@ class MindGridChain:
                 raise ValueError("Wrong network")
 
             history = payload.get("network_finality", [])
-            if not isinstance(history, list) or history:
-                raise ValueError("Network finality history not supported yet")
-            if self._network_finality.snapshot():
-                raise ValueError("Network finality rollback prohibited")
+            if not isinstance(history, list):
+                raise ValueError("Invalid network finality history")
 
             blocks = copy.deepcopy(payload["chain"])
 
@@ -712,11 +708,15 @@ class MindGridChain:
             if stored_rewards.snapshot() != rewards.snapshot():
                 raise ValueError("Reward state integrity failure")
 
+            verified_history = self._validate_network_history(blocks, history)
+            if verified_history[:len(self._network_finality)] != self._network_finality:
+                raise ValueError("Network finality rollback prohibited")
             checkpoint = self._validate_checkpoint(blocks, payload.get("checkpoint"))
             self._require_checkpoint(blocks)
             if self._checkpoint is not None and (checkpoint is None or checkpoint["height"] < self._checkpoint["height"]):
                 raise ValueError("Checkpoint rollback in storage")
             self._checkpoint = checkpoint
+            self._network_finality = verified_history
             self.chain = blocks
             self.balances = balances
             self.nonces = nonces
