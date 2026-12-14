@@ -316,6 +316,28 @@ class MindGridChain:
             height = self._checkpoint["height"]
             if len(blocks) <= height or blocks[height]["hash"] != self._checkpoint["block_hash"]:
                 raise ValueError("Candidate conflicts with local checkpoint")
+                   def _get_finalized_validators(self, blocks, checkpoint):
+
+        if not isinstance(checkpoint, dict):
+            raise ValueError("Invalid checkpoint")
+
+        height = checkpoint.get("height")
+
+        if type(height) is not int or not 1 <= height < len(blocks):
+            raise ValueError("Invalid finalized height")
+
+        if blocks[height]["hash"] != checkpoint.get("block_hash"):
+            raise ValueError("Finalized block mismatch")
+
+        _, _, _, _, stakes = self.replay(
+            blocks[:height + 1]
+        )
+
+        from validator_set import validate_validator_set
+
+        return validate_validator_set(
+            stakes.get_active_validators()
+        ) 
     def verify_network_checkpoint(self, certificate):
 
         with self.lock:
