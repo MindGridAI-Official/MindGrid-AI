@@ -148,7 +148,19 @@ class MindGridNode:
 
             if self.miner is not None:
                 self.miner.stop()
+    def submit_checkpoint(self, certificate):
 
+        with self.chain.lock:
+            return self.chain.accept_checkpoint(
+                copy.deepcopy(certificate)
+            )
+
+    def get_checkpoint(self):
+
+        with self.chain.lock:
+            return copy.deepcopy(
+                self.chain.get_checkpoint()
+            )
     def get_balance(self, address):
 
         if not valid_address(address):
