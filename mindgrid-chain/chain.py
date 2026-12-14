@@ -316,28 +316,36 @@ class MindGridChain:
             height = self._checkpoint["height"]
             if len(blocks) <= height or blocks[height]["hash"] != self._checkpoint["block_hash"]:
                 raise ValueError("Candidate conflicts with local checkpoint")
-                   def _get_finalized_validators(self, blocks, checkpoint):
+    def _get_finalized_validators(self, blocks, checkpoint):
+        from validator_set import validate_validator_set
 
         if not isinstance(checkpoint, dict):
             raise ValueError("Invalid checkpoint")
-
         height = checkpoint.get("height")
-
         if type(height) is not int or not 1 <= height < len(blocks):
             raise ValueError("Invalid finalized height")
-
         if blocks[height]["hash"] != checkpoint.get("block_hash"):
             raise ValueError("Finalized block mismatch")
+        _, _, _, _, stakes = self.replay(blocks[:height + 1])
+        return validate_validator_set(stakes.get_active_validators())
 
-        _, _, _, _, stakes = self.replay(
-            blocks[:height + 1]
-        )
+    def _validate_network_history(self, blocks, history):
+        if not isinstance(history, list):
+            raise ValueError("Invalid finality history")
+        state = MindGridFinalityState()
+        for certificate in history:
+            if not isinstance(certificate, dict):
+                raise ValueError("Invalid certificate")
+            height = certificate.get("height")
+            if type(height) is not int or not 1 <= height < len(blocks):
+                raise ValueError("Invalid checkpoint height")
+            previous = state.get_latest()
+            validators = None
+            if previous is not None:
+                validators = self._get_finalized_validators(blocks, previous)
+            state.append_verified(certificate, blocks[height]["hash"], height, validators)
+        return state
 
-        from validator_set import validate_validator_set
-
-        return validate_validator_set(
-            stakes.get_active_validators()
-        ) 
     def verify_network_checkpoint(self, certificate):
 
         with self.lock:
