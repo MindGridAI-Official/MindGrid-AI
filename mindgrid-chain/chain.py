@@ -23,6 +23,7 @@ from consensus import (
 from finality import prepare_certificate
 from finality_rules import validate_network_checkpoint
 from finality_config import FINALITY_ENABLED
+from finality_state import MindGridFinalityState
 from block import validate_block
 from difficulty import expected_target, INITIAL_TARGET
 
@@ -68,6 +69,7 @@ class MindGridChain:
         self.stake_state = MindGridStakeState()
 
         self._checkpoint = None
+        self._network_finality = MindGridFinalityState()
         self.fork_choice = MindGridForkChoice(self)
 
         if self.path.exists():
@@ -324,6 +326,10 @@ class MindGridChain:
             raise ValueError(
                 "Network checkpoint validation not activated"
             )
+    def get_network_finality_history(self):
+        with self.lock:
+            return self._network_finality.snapshot()
+
     def get_checkpoint(self):
         with self.lock:
             return copy.deepcopy(self._checkpoint)
@@ -381,6 +387,9 @@ class MindGridChain:
                 )
 
                 self._validate_checkpoint(self.chain, self._checkpoint)
+                # Fail closed until full network history verification is implemented.
+                if self._network_finality.snapshot():
+                    return False
 
                 return (
                     balances == self.balances
@@ -578,7 +587,8 @@ class MindGridChain:
                 "network": NETWORK,
                 "chain": self.chain,
                 "reward_state": self.reward_state.snapshot(),
-                "checkpoint": self._checkpoint
+                "checkpoint": self._checkpoint,
+                "network_finality": self._network_finality.snapshot()
             })
 
             temp_name = None
@@ -619,12 +629,19 @@ class MindGridChain:
 
             if set(payload) not in (
                 {"network", "chain", "reward_state"},
-                {"network", "chain", "reward_state", "checkpoint"}
+                {"network", "chain", "reward_state", "checkpoint"},
+                {"network", "chain", "reward_state", "checkpoint", "network_finality"}
             ):
                 raise ValueError("Invalid storage format")
 
             if payload["network"] != NETWORK:
                 raise ValueError("Wrong network")
+
+            history = payload.get("network_finality", [])
+            if not isinstance(history, list) or history:
+                raise ValueError("Network finality history not supported yet")
+            if self._network_finality.snapshot():
+                raise ValueError("Network finality rollback prohibited")
 
             blocks = copy.deepcopy(payload["chain"])
 
