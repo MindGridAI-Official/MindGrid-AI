@@ -727,3 +727,71 @@ jobs:
               assert sum(balances.values()) == restored.chain.get_total_supply()
               print('RELEASE HEIGHT BOUNDARY VERIFIED')
           PY
+
+      - name: Verify validator votes and quorum certificates
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import copy
+          from wallet import create_wallet
+          from staking import MINIMUM_STAKE, verify_vote
+          from validator import sign_vote
+          from vote_pool import MindGridVotePool
+          from finality import validate_certificate, prepare_certificate
+
+          def reject(fn):
+              try:
+                  fn()
+              except ValueError:
+                  return
+              raise AssertionError('Invalid operation accepted')
+
+          a, b, c, outsider = [create_wallet() for _ in range(4)]
+          stakes = {w['address']: MINIMUM_STAKE for w in (a, b, c)}
+          height, round_number = 1, 0
+          h, other = 'a' * 64, 'b' * 64
+          pool = MindGridVotePool(height, round_number, stakes)
+          votes = [sign_vote(w, h, height, round_number) for w in (a, b, c)]
+          assert verify_vote(votes[0], h, height, round_number)
+          assert not verify_vote(votes[0], other, height, round_number)
+          assert not verify_vote(votes[0], h, height + 1, round_number)
+          assert not verify_vote(votes[0], h, height, round_number + 1)
+          reject(lambda: pool.add_vote(h, sign_vote(outsider, h, height, round_number)))
+          assert pool.add_vote(h, votes[0])
+          assert not pool.add_vote(h, votes[0])
+          assert pool.add_vote(h, votes[1])
+          assert not pool.has_quorum(h)
+          reject(lambda: pool.get_certificate(h))
+          print('SIGNATURES AND STRICT TWO-THIRDS THRESHOLD VERIFIED')
+          assert pool.add_vote(h, votes[2])
+          assert pool.has_quorum(h)
+          certificate = pool.get_certificate(h)
+          assert validate_certificate(certificate, stakes, h, height, round_number)
+          prepared = prepare_certificate(certificate, stakes, h, height, round_number)
+          assert [v['validator'] for v in prepared['votes']] == sorted(stakes)
+          reject(lambda: validate_certificate(certificate, stakes, other, height, round_number))
+          reject(lambda: validate_certificate(certificate, stakes, h, height + 1, round_number))
+          reject(lambda: validate_certificate(certificate, stakes, h, height, round_number + 1))
+          for invalid_votes in (votes[:2], [votes[0], votes[0], votes[2]]):
+              invalid = dict(certificate, votes=invalid_votes)
+              reject(lambda: validate_certificate(invalid, stakes, h, height, round_number))
+          invalid = copy.deepcopy(certificate)
+          sig = invalid['votes'][0]['signature']
+          invalid['votes'][0]['signature'] = ('0' if sig[0] != '0' else '1') + sig[1:]
+          reject(lambda: validate_certificate(invalid, stakes, h, height, round_number))
+          print('CERTIFICATE VALIDATION VERIFIED')
+          # Isolated test keys only: simulate equivocation to verify detection.
+          conflicting = sign_vote(a, other, height, round_number)
+          reject(lambda: pool.add_vote(other, conflicting))
+          evidence = pool.get_conflicts()[a['address']]
+          assert verify_vote(evidence['first']['vote'], h, height, round_number)
+          assert verify_vote(evidence['second']['vote'], other, height, round_number)
+          assert pool.get_approved_stake(other) == 0
+          assert not pool.has_quorum(other)
+          print('CONFLICTING VOTE DETECTION VERIFIED')
+          weighted = {a['address']: 3 * MINIMUM_STAKE, b['address']: MINIMUM_STAKE}
+          weighted_pool = MindGridVotePool(height, round_number, weighted)
+          assert weighted_pool.add_vote(h, votes[0])
+          assert weighted_pool.has_quorum(h)
+          print('STAKE-WEIGHTED QUORUM VERIFIED')
+          PY
