@@ -1,5 +1,6 @@
 
 import copy
+import hashlib
 import json
 import os
 import tempfile
@@ -20,8 +21,7 @@ from consensus import (
     calculate_block_hash
 )
 
-from finality import prepare_certificate
-from finality_rules import validate_network_checkpoint
+from finality import prepare_certificate, prepare_network_certificate
 from finality_config import FINALITY_ENABLED
 from finality_state import MindGridFinalityState
 from block import validate_block
@@ -312,6 +312,12 @@ class MindGridChain:
         )
 
     def _require_checkpoint(self, blocks):
+        history = self._network_finality.snapshot()
+        if history:
+            latest = history[-1]
+            height = latest["height"]
+            if len(blocks) <= height or blocks[height]["hash"] != latest["block_hash"]:
+                raise ValueError("Candidate conflicts with network finality")
         if self._checkpoint is not None:
             height = self._checkpoint["height"]
             if len(blocks) <= height or blocks[height]["hash"] != self._checkpoint["block_hash"]:
@@ -332,30 +338,50 @@ class MindGridChain:
     def _validate_network_history(self, blocks, history):
         if not isinstance(history, list):
             raise ValueError("Invalid finality history")
-        state = MindGridFinalityState()
+        if not history:
+            return []
+        if FINALITY_ENABLED is not True:
+            raise ValueError("Network finality disabled")
+        from finality_config import FINALITY_ACTIVATION_HEIGHT
+        from validator_set import get_initial_validators
+        activation = FINALITY_ACTIVATION_HEIGHT
+        initial = get_initial_validators()
+        config_hash = hashlib.sha3_256(
+            b"MindGrid:FinalityConfig:v1:" + canonical({
+                "network": NETWORK, "genesis": self.genesis()["hash"],
+                "activation_height": activation, "initial_validators": initial,
+                "round": 0
+            })
+        ).hexdigest()
+        self.replay(blocks)
+        prepared = []
         for certificate in history:
-            if not isinstance(certificate, dict):
-                raise ValueError("Invalid certificate")
-            height = certificate.get("height")
-            if type(height) is not int or not 1 <= height < len(blocks):
-                raise ValueError("Invalid checkpoint height")
-            previous = state.get_latest()
-            validators = None
-            if previous is not None:
-                validators = self._get_finalized_validators(blocks, previous)
-            state.append_verified(certificate, blocks[height]["hash"], height, validators)
-        return state
+            height = activation + len(prepared)
+            if not 1 <= height < len(blocks):
+                raise ValueError("Checkpoint height outside chain")
+            if prepared:
+                validators = self._get_finalized_validators(blocks, prepared[-1])
+            else:
+                _, _, _, _, stakes = self.replay(blocks[:height])
+                locked = stakes.get_active_validators()
+                if any(locked.get(a, 0) != w for a, w in initial.items()):
+                    raise ValueError("Initial validator stake mismatch")
+                validators = initial
+            prepared.append(prepare_network_certificate(
+                certificate, validators, blocks[height]["hash"], height,
+                blocks[height - 1]["hash"], config_hash
+            ))
+        return prepared
 
     def verify_network_checkpoint(self, certificate):
-
         with self.lock:
-
             if FINALITY_ENABLED is not True:
                 raise ValueError("Network finality disabled")
+            history = self._network_finality.snapshot()
+            return self._validate_network_history(
+                self.chain, history + [copy.deepcopy(certificate)]
+            )[-1]
 
-            raise ValueError(
-                "Network checkpoint validation not activated"
-            )
     def get_network_finality_history(self):
         with self.lock:
             return self._network_finality.snapshot()
