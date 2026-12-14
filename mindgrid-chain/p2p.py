@@ -194,6 +194,21 @@ class MindGridP2P:
                 response_type = "block_accepted"
                 response = {"hash": result}
 
+            elif kind == "network_checkpoint":
+
+                result = await asyncio.to_thread(
+                    self.node.submit_network_checkpoint, payload
+                )
+                if result is not True:
+                    return result
+                history = await asyncio.to_thread(
+                    self.node.get_network_finality_history
+                )
+                payload = next(cert for cert in history
+                               if cert["height"] == payload["height"])
+                response_type = "network_checkpoint_accepted"
+                response = {"height": payload["height"]}
+
             else:
 
                 raise ValueError("Unsupported relay type")
@@ -294,7 +309,7 @@ class MindGridP2P:
                 {"height": height, "certificate": certificate}
             )
 
-        elif kind in {"transaction", "block"}:
+        elif kind in {"transaction", "block", "network_checkpoint"}:
 
             await self.accept_and_relay(
                 writer,
@@ -308,6 +323,7 @@ class MindGridP2P:
             "block_response",
             "checkpoint_response",
             "network_checkpoint_response",
+            "network_checkpoint_accepted",
             "transaction_accepted",
             "block_accepted"
         }:
@@ -439,9 +455,19 @@ class MindGridP2P:
 
         if message_type not in {
             "block",
-            "transaction"
+            "transaction",
+            "network_checkpoint"
         }:
             raise ValueError("Invalid broadcast type")
+
+        if message_type == "network_checkpoint":
+            history = await asyncio.to_thread(
+                self.node.get_network_finality_history
+            )
+            if payload not in history:
+                # Certificates may be normalized by the chain; only relay
+                # the verified, stored representation.
+                raise ValueError("Checkpoint not stored")
 
         identifier = self.message_id(
             message_type,
@@ -479,6 +505,12 @@ class MindGridP2P:
             None,
             "transaction",
             transaction
+        )
+
+    async def publish_network_checkpoint(self, certificate):
+
+        return await self.accept_and_relay(
+            None, "network_checkpoint", certificate
         )
 
     async def mine_and_broadcast(self):
