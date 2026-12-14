@@ -11,6 +11,7 @@ on:
 jobs:
   test-wallet:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
@@ -22,8 +23,80 @@ jobs:
       - name: Install dependencies
         run: pip install -r mindgrid-chain/requirements.txt
 
+      - name: Check Python modules
+        run: python -m compileall -q mindgrid-chain
+
       - name: Test wallet
         run: python mindgrid-chain/wallet.py
 
       - name: Test blockchain
         run: python mindgrid-chain/chain.py
+
+      - name: Verify mining and emission
+        working-directory: mindgrid-chain
+        run: |
+          python - <<'PY'
+          import tempfile
+          from pathlib import Path
+
+          from wallet import create_wallet, DECIMALS
+          from chain import MindGridChain
+          from miner import MindGridMiner
+          from rewards import available_rewards
+
+          wallet = create_wallet()
+          address = wallet["address"]
+
+          with tempfile.TemporaryDirectory() as directory:
+
+              path = Path(directory) / "chain.json"
+
+              chain = MindGridChain(path)
+
+              assert chain.get_height() == 0
+              assert chain.get_total_supply() == 0
+              assert chain.validate_chain()
+
+              expected = available_rewards(
+                  1,
+                  chain.reward_state.issued_rewards
+              )["pow"]
+
+              assert expected > 0
+
+              miner = MindGridMiner(chain, address)
+
+              block = None
+
+              for attempt in range(20):
+                  block = miner.mine_block()
+                  if block is not None:
+                      break
+
+              assert block is not None, "Mining failed"
+
+              assert chain.get_height() == 1
+              assert chain.get_balance(address) == expected
+              assert chain.get_total_supply() == expected
+              assert chain.validate_chain()
+
+              restored = MindGridChain(path)
+
+              assert restored.get_height() == 1
+              assert restored.get_balance(address) == expected
+              assert restored.get_total_supply() == expected
+              assert restored.validate_chain()
+
+              status = restored.get_emission_status()
+
+              assert status["issued_rewards"]["pow"] == expected
+              assert status["issued_rewards"]["pos"] == 0
+              assert status["issued_rewards"]["ai_compute"] == 0
+
+              print("BLOCK MINED SUCCESSFULLY")
+              print("BLOCK HASH:", block["hash"])
+              print("WALLET ADDRESS:", address)
+              print("BALANCE:", expected / 10**DECIMALS, "MGRD")
+              print("STORAGE VERIFIED")
+              print("EMISSION VERIFIED")
+          PY
